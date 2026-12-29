@@ -53,6 +53,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [bucketView, setBucketView] = useState<'All' | RequirementBucket>('All');
   const [converted, setConverted] = useState(false);
   const [showBurnTuning, setShowBurnTuning] = useState(false);
+  const [simExpanded, setSimExpanded] = useState(false);
   const [photoItem, setPhotoItem] = useState<{ id: string; name: string } | null>(null);
   const [photoDraft, setPhotoDraft] = useState('');
   const [photoError, setPhotoError] = useState('');
@@ -143,7 +144,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
     targetBudget > 0 ? Math.min(100, Math.round((calc.totalCapex / targetBudget) * 100)) : 0;
 
   return (
-    <div className="space-y-5 reveal-rise pb-48 lg:pb-32">
+    <div className={`space-y-5 reveal-rise ${totalItemsInCart > 0 ? (simExpanded ? 'pb-72 lg:pb-32' : 'pb-40 lg:pb-32') : 'pb-10 lg:pb-6'}`}>
       {/* Compact Visual Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div className="space-y-1">
@@ -423,7 +424,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       </div>
 
       {/* Visual E-Commerce Hardware Store Grid with Real Studio Photos */}
-      <section className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+      <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4">
         {visibleLines.map((line) => {
           const isInCart = line.included && line.qty > 0;
           const badgeClass =
@@ -433,7 +434,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 ? 'badge-paused'
                 : 'glass-well text-ink-subtle';
           const badgeLabel =
-            line.item.bucket === 'Ignorable' ? 'Skip Now' : line.item.bucket;
+            line.item.bucket === 'Ignorable' ? 'Skip' : line.item.bucket;
 
           const activePhotoUrl =
             planner.customPhotoOverrides?.[line.item.id] ?? line.item.imageUrl ?? null;
@@ -441,18 +442,18 @@ export const SetupView: React.FC<SetupViewProps> = ({
           return (
             <article
               key={line.item.id}
-              className={`glass-card glass-card-hover rounded-[20px] p-3.5 sm:p-4 flex flex-col justify-between gap-3 ${
+              className={`glass-card glass-card-hover rounded-[20px] p-2.5 sm:p-4 flex flex-col justify-between gap-2.5 sm:gap-3 min-w-0 ${
                 isInCart ? 'ring-1 ring-[#141518]/18 dark:ring-white/25' : ''
               }`}
             >
               {/* Top-left colored pill badge + optional per-controller note */}
-              <div className="flex items-center justify-between gap-1.5">
-                <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap ${badgeClass}`}>
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap shrink-0 ${badgeClass}`}>
                   {badgeLabel}
                 </span>
                 {line.item.id === 'itm-ctrl' ? (
-                  <span className="text-[10px] font-mono tabular-nums text-ok font-semibold truncate">
-                    {formatMoney(controllerRate, currency)}/h each
+                  <span className="text-[10px] font-mono tabular-nums text-ok font-semibold whitespace-nowrap shrink-0">
+                    {formatMoney(controllerRate, currency)}/h
                   </span>
                 ) : line.item.stationKind ? (
                   <span className="text-[10px] font-mono tabular-nums text-ink-subtle truncate">
@@ -506,9 +507,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </p>
               </div>
 
-              {/* Unit price + One-tap Add / Stepper */}
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <div className="min-w-0">
+              {/* Unit price + One-tap Add / Stepper (stacks gracefully on narrow 360px phones) */}
+              <div className="flex flex-col items-stretch min-[420px]:flex-row min-[420px]:items-center min-[420px]:justify-between gap-2 pt-0.5">
+                <div className="min-w-0 flex items-baseline justify-between min-[420px]:block">
                   <div className="font-mono tabular-nums text-xs sm:text-sm font-semibold text-ink leading-tight whitespace-nowrap">
                     {formatMoney(line.unitCost, currency)}
                   </div>
@@ -520,7 +521,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </div>
 
                 {isInCart ? (
-                  <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full border border-hairline bg-surface-subtle shrink-0">
+                  <div className="inline-flex items-center justify-between min-[420px]:justify-center gap-0.5 p-0.5 rounded-full border border-hairline bg-surface-subtle shrink-0">
                     <button
                       type="button"
                       onClick={() => handleQty(line.item.id, line.item.bucket, line.qty - 1)}
@@ -546,7 +547,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     type="button"
                     onClick={() => handleQty(line.item.id, line.item.bucket, 1)}
                     aria-label={`Add ${line.item.name} to setup cart`}
-                    className="press-tactile inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[11px] font-medium cursor-pointer whitespace-nowrap shrink-0"
+                    className="press-tactile inline-flex items-center justify-center gap-1 h-8 px-3 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[11px] font-medium cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <Plus className="w-3 h-3" strokeWidth={2.2} />
                     Add
@@ -558,36 +559,81 @@ export const SetupView: React.FC<SetupViewProps> = ({
         })}
       </section>
 
-      {/* Pinned Bottom Live Income & ROI Simulator Bar */}
+      {/* Pinned Bottom Live Income & ROI Simulator Bar (compact & expandable on mobile/tablet) */}
       {totalItemsInCart > 0 && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed left-3 right-3 lg:left-1/2 lg:-translate-x-1/2 lg:w-[calc(min(100vw-40px,1440px)-32px)] bottom-[calc(76px+env(safe-area-inset-bottom,0px))] lg:bottom-5 z-20 glass-sheet rounded-[22px] p-3 sm:p-4 shadow-xl border border-hairline-strong"
+          className="fixed left-3 right-3 lg:left-1/2 lg:-translate-x-1/2 lg:w-[calc(min(100vw-40px,1440px)-32px)] bottom-[calc(76px+env(safe-area-inset-bottom,0px))] lg:bottom-5 z-20 glass-sheet rounded-[22px] p-2.5 sm:p-3.5 lg:p-4 shadow-xl border border-hairline-strong"
           role="region"
           aria-label="Live Setup CapEx and ROI Simulator"
         >
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            {/* Cart CapEx + Live Projected Earnings */}
-            <div className="flex items-center justify-between lg:justify-start gap-4 sm:gap-6">
+          {/* Compact mobile/tablet summary row */}
+          <div className="flex lg:hidden items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setSimExpanded((v) => !v)}
+              aria-expanded={simExpanded}
+              className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+            >
+              <span className="w-8 h-8 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] flex items-center justify-center shrink-0">
+                <ShoppingBag className="w-3.5 h-3.5" strokeWidth={1.8} />
+              </span>
+              <div className="min-w-0">
+                <div className="font-mono tabular-nums text-sm font-semibold text-ink leading-tight whitespace-nowrap">
+                  {formatMoney(calc.totalCapex, currency)}
+                  <span className="ml-1.5 text-[10px] font-medium text-ok">
+                    {formatMoney(calc.projectedMonthlyRevenue, currency)}/mo
+                  </span>
+                </div>
+                <div className="text-[10px] text-ink-subtle flex items-center gap-1 whitespace-nowrap">
+                  <span>{calc.stationCount} TVs · {calc.controllerCount} pads</span>
+                  {simExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLaunch}
+              className="press-tactile inline-flex items-center justify-center gap-1 h-10 px-3.5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 shadow-sm"
+            >
+              {converted ? (
+                <>
+                  <Check className="w-3.5 h-3.5" strokeWidth={2.2} />
+                  Launched
+                </>
+              ) : (
+                <>
+                  Launch
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={2} />
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Expanded controls on mobile/tablet OR always-visible full row on desktop */}
+          <div className={`${simExpanded ? 'flex mt-3 pt-3 border-t border-hairline' : 'hidden'} lg:flex flex-col lg:flex-row lg:items-center justify-between gap-3`}>
+            {/* Cart CapEx + Live Projected Earnings (desktop) */}
+            <div className="hidden lg:flex items-center gap-5 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-9 h-9 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] flex items-center justify-center shrink-0">
                   <ShoppingBag className="w-4 h-4" strokeWidth={1.8} />
                 </span>
                 <div className="min-w-0">
-                  <div className="text-[10px] text-ink-subtle font-medium uppercase tracking-wider">
+                  <div className="text-[10px] text-ink-subtle font-medium uppercase tracking-wider whitespace-nowrap">
                     {calc.stationCount} TVs · {calc.controllerCount} pads
                   </div>
-                  <div className="font-mono tabular-nums text-base sm:text-lg font-semibold text-ink leading-tight">
+                  <div className="font-mono tabular-nums text-lg font-semibold text-ink leading-tight whitespace-nowrap">
                     {formatMoney(calc.totalCapex, currency)}
                   </div>
                 </div>
               </div>
 
-              <div className="text-right lg:text-left">
-                <div className="inline-flex items-center gap-1 text-[10px] text-ok font-medium">
+              <div className="text-left">
+                <div className="inline-flex items-center gap-1 text-[10px] text-ok font-medium whitespace-nowrap">
                   <Sparkles className="w-3 h-3" />
                   Est. {formatMoney(dailyEstRevenue, currency)}/day
                 </div>
-                <div className="font-mono tabular-nums text-sm sm:text-base font-semibold text-ink leading-tight">
+                <div className="font-mono tabular-nums text-base font-semibold text-ink leading-tight whitespace-nowrap">
                   {formatMoney(calc.projectedMonthlyRevenue, currency)}
                   <span className="text-[11px] font-normal text-ink-subtle">/mo</span>
                 </div>
@@ -595,10 +641,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
             </div>
 
             {/* Interactive Daily Play Hours Slider + Per-Controller Rate Stepper */}
-            <div className="flex flex-wrap items-center gap-3 sm:gap-4 flex-1 lg:max-w-md">
-              <div className="flex-1 min-w-[140px] space-y-1">
+            <div className="flex flex-wrap items-center gap-3 flex-1 lg:max-w-md min-w-0">
+              <div className="flex-1 min-w-[130px] space-y-1">
                 <div className="flex items-center justify-between text-[10px] text-ink-muted">
-                  <span>Daily Hrs / Controller</span>
+                  <span>Daily Hrs / Pad</span>
                   <span className="font-mono tabular-nums font-semibold text-ink">
                     {planner.avgDailyHoursPerStation}h
                   </span>
@@ -653,9 +699,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
               </div>
             </div>
 
-            {/* Payback Gauge + Launch Floor CTA */}
+            {/* Payback Gauge + Desktop Launch Floor CTA */}
             <div className="flex items-center justify-between lg:justify-end gap-3 shrink-0">
-              <div className="w-28 sm:w-32 space-y-1">
+              <div className="flex-1 lg:flex-none lg:w-28 xl:w-32 space-y-1">
                 <div className="flex items-center justify-between text-[10px]">
                   <span className="text-ink-subtle">Payback</span>
                   <span
@@ -679,7 +725,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <button
                 type="button"
                 onClick={handleLaunch}
-                className="press-tactile inline-flex items-center justify-center gap-1.5 h-11 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer whitespace-nowrap shadow-sm"
+                className="hidden lg:inline-flex press-tactile items-center justify-center gap-1.5 h-11 px-4 xl:px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer whitespace-nowrap shadow-sm"
               >
                 {converted ? (
                   <>

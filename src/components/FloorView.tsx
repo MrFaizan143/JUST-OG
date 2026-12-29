@@ -465,23 +465,56 @@ export const FloorView: React.FC<FloorViewProps> = ({
         </div>
       </section>
 
+      {/* Tablet Bento Grid (md to lg: full-width Hero + clean 4-column KPI row) */}
+      <section className="hidden md:flex lg:hidden flex-col gap-3.5">
+        {renderHeroCard('w-full')}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {renderKpiTile(
+            'Occupancy',
+            `${occupancyPct}%`,
+            `${activeCount}/${stations.length} stations`,
+            <MiniBarSparkline values={sparkOcc} />
+          )}
+          {renderKpiTile(
+            'Avg Session',
+            avgSessionMins > 0 ? `${avgSessionMins}m` : '—',
+            'Settled bills',
+            <MiniBarSparkline values={sparkDur} />
+          )}
+          {renderKpiTile(
+            'Charging',
+            `${chargingAssets.length}/${totalDocks}`,
+            `${readyCtrlCount} ready`,
+            <div className="w-16 pb-1">
+              <DashedProgressTicks filled={chargingAssets.length} total={Math.min(5, totalDocks)} />
+            </div>
+          )}
+          {renderKpiTile(
+            'Players',
+            String(activePlayers),
+            `${repeatCustomers} repeat`,
+            <DotMatrixGrid active={activePlayers} total={15} />
+          )}
+        </div>
+      </section>
+
       {/* Mobile Horizontal Snap-Scroll Strip (keeps stations visible near the fold) */}
-      <div className="lg:hidden">
+      <div className="md:hidden">
       <section className="snap-strip gap-3 -mx-3 px-3 pb-1" aria-label="Floor metrics">
-        {renderHeroCard('w-[86vw] max-w-[340px]')}
+        {renderHeroCard('w-[84vw] max-w-[330px]')}
         {renderKpiTile(
           'Occupancy',
           `${occupancyPct}%`,
           `${activeCount}/${stations.length} stations`,
           <MiniBarSparkline values={sparkOcc} />,
-          'w-[54vw] max-w-[210px]'
+          'w-[52vw] max-w-[196px]'
         )}
         {renderKpiTile(
           'Active Players',
           String(activePlayers),
           `${repeatCustomers} repeat`,
           <DotMatrixGrid active={activePlayers} total={15} />,
-          'w-[54vw] max-w-[210px]'
+          'w-[52vw] max-w-[196px]'
         )}
         {renderKpiTile(
           'Charging Docks',
@@ -490,14 +523,14 @@ export const FloorView: React.FC<FloorViewProps> = ({
           <div className="w-16 pb-1">
             <DashedProgressTicks filled={chargingAssets.length} total={Math.min(5, totalDocks)} />
           </div>,
-          'w-[54vw] max-w-[210px]'
+          'w-[52vw] max-w-[196px]'
         )}
         {renderKpiTile(
           'Avg Session',
           avgSessionMins > 0 ? `${avgSessionMins}m` : '—',
           'Settled bills',
           <MiniBarSparkline values={sparkDur} />,
-          'w-[54vw] max-w-[210px]'
+          'w-[52vw] max-w-[196px]'
         )}
       </section>
       </div>

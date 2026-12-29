@@ -2132,20 +2132,20 @@ export default function App() {
           <div className="flex-1 flex flex-col min-w-0">
             {/* Desktop Clean Top Header */}
             <header className="hidden lg:flex items-center justify-between gap-4 pb-4 px-1">
-              <div className="flex items-center gap-5 min-w-0">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-ink-subtle leading-none mb-1">
+              <div className="flex items-center gap-4 xl:gap-5 min-w-0">
+                <div className="min-w-0 shrink-0">
+                  <div className="text-[11px] font-medium text-ink-subtle leading-none mb-1 whitespace-nowrap">
                     {db?.branding.loungeName ?? 'Local-first OS'}
                   </div>
-                  <div className="text-lg font-semibold tracking-[-0.025em] text-ink leading-tight truncate">
+                  <div className="text-lg font-semibold tracking-[-0.025em] text-ink leading-tight whitespace-nowrap">
                     {getGreeting()}, <span className="font-bold">{BRAND_DISPLAY}</span>
                   </div>
                 </div>
 
-                {/* Concentric horizontal tab navigation (outer p-1 r=12px -> inner r=8px) */}
+                {/* Concentric horizontal tab navigation (shown at xl+ where left icon rail + greeting + tabs all breathe without truncation) */}
                 <nav
                   aria-label="Primary navigation"
-                  className="inline-flex items-center gap-0.5 p-1 rounded-[12px] border border-hairline bg-surface-subtle shrink-0"
+                  className="hidden xl:inline-flex items-center gap-0.5 p-1 rounded-[12px] border border-hairline bg-surface-subtle shrink-0"
                 >
                   {NAV_ITEMS.map((item) => {
                     const active = activeTab === item.id;
@@ -2173,11 +2173,11 @@ export default function App() {
                   type="button"
                   onClick={() => setPaletteOpen(true)}
                   aria-label="Open command palette"
-                  className="press-tactile inline-flex items-center gap-2.5 h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs text-ink-muted hover:text-ink hover:border-hairline-strong cursor-pointer whitespace-nowrap shrink-0"
+                  className="press-tactile inline-flex items-center justify-center gap-2.5 h-10 w-10 xl:w-auto xl:px-4 rounded-full border border-hairline bg-surface-subtle text-xs text-ink-muted hover:text-ink hover:border-hairline-strong cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <Search className="w-3.5 h-3.5" strokeWidth={1.7} />
-                  <span>Search…</span>
-                  <kbd className="font-mono text-[10px] text-ink-subtle bg-ink/[0.06] px-1.5 py-0.5 rounded-[6px]">⌘K</kbd>
+                  <Search className="w-4 h-4 xl:w-3.5 xl:h-3.5" strokeWidth={1.7} />
+                  <span className="hidden xl:inline">Search…</span>
+                  <kbd className="hidden xl:inline font-mono text-[10px] text-ink-subtle bg-ink/[0.06] px-1.5 py-0.5 rounded-[6px]">⌘K</kbd>
                 </button>
 
                 <button
