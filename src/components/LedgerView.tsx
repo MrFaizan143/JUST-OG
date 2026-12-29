@@ -95,12 +95,26 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   const monthlyBurn = useMemo(() => summarizeMonthlyBurn(db.expenses), [db.expenses]);
 
   const handleExportBackup = () => {
-    triggerJsonDownload(getBackupFilename(), serializeBackupJson(db));
-    setBackupMsg(`Exported ${getBackupFilename()}`);
+    const run = () => {
+      triggerJsonDownload(getBackupFilename(), serializeBackupJson(db));
+      setBackupMsg(`Exported ${getBackupFilename()}`);
+    };
+    if (!isOwnerMode) {
+      onRequireOwner('Export JSON backup', () => run());
+      return;
+    }
+    run();
   };
 
   const handleExportZReport = (record: ZReportRecord | typeof zPreview) => {
-    triggerJsonDownload(getZReportFilename(record.date), JSON.stringify(record, null, 2));
+    const run = () => {
+      triggerJsonDownload(getZReportFilename(record.date), JSON.stringify(record, null, 2));
+    };
+    if (!isOwnerMode) {
+      onRequireOwner('Export Z-Report JSON', () => run());
+      return;
+    }
+    run();
   };
 
   const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -115,8 +129,15 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
         setBackupMsg(check.error);
         return;
       }
-      onRestoreBackup(check.data, check.version);
-      setBackupMsg(`Restored backup (schema v${check.version}) successfully.`);
+      const applyRestore = () => {
+        onRestoreBackup(check.data, check.version);
+        setBackupMsg(`Restored backup (schema v${check.version}) successfully.`);
+      };
+      if (!isOwnerMode) {
+        onRequireOwner('Restore JSON backup (overwrites data)', () => applyRestore());
+        return;
+      }
+      applyRestore();
     };
     reader.readAsText(file);
     e.target.value = '';

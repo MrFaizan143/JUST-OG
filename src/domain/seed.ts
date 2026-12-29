@@ -58,6 +58,16 @@ export async function createSeedDatabase(options?: { blank?: boolean }): Promise
     onboardingComplete: !options?.blank,
     ownerPinHash: pinHash,
     ownerPinIsDefault: true,
+    biometricCredentialId: null,
+    biometricLabel: '',
+    autoLockSeconds: 0,
+    requirePinForTimerStop: true,
+    counterLocked: false,
+    roundingRule: 'exact',
+    voidGraceMinutes: 3,
+    powerCutActive: false,
+    powerCutAt: null,
+    powerCutStationIds: [],
   };
 
   if (options?.blank) {

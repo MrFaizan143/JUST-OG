@@ -438,3 +438,149 @@ export function transferStationSession(params: {
     ok: true,
   };
 }
+
+/**
+ * Global Power Cut freeze: pauses every currently Running station at the exact same timestamp
+ * and returns the IDs that were newly frozen so previously paused stations stay paused on Resume All.
+ */
+export function freezeAllStationsForPowerCut(
+  stations: Station[],
+  now = Date.now()
+): { stations: Station[]; frozenIds: string[] } {
+  const frozenIds: string[] = [];
+  const next = stations.map((st) => {
+    if (st.status !== 'Running' || !st.activeSession || st.activeSession.pausedAt !== null) {
+      return st;
+    }
+    frozenIds.push(st.id);
+    return {
+      ...st,
+      status: 'Paused' as const,
+      activeSession: {
+        ...st.activeSession,
+        pausedAt: now,
+      },
+    };
+  });
+  return { stations: next, frozenIds };
+}
+
+/**
+ * Resumes only the stations frozen by the Power Cut, adding exact outage duration to totalPausedMs.
+ */
+export function resumeAllStationsFromPowerCut(
+  stations: Station[],
+  frozenIds: string[],
+  now = Date.now()
+): Station[] {
+  const set = new Set(frozenIds);
+  return stations.map((st) => {
+    if (!st.activeSession || st.activeSession.pausedAt === null) return st;
+    if (set.size > 0 && !set.has(st.id)) return st;
+    const pausedDur = Math.max(0, now - st.activeSession.pausedAt);
+    return {
+      ...st,
+      status: 'Running' as const,
+      activeSession: {
+        ...st.activeSession,
+        pausedAt: null,
+        totalPausedMs: st.activeSession.totalPausedMs + pausedDur,
+      },
+    };
+  });
+}
+
+/**
+ * Turns off / freezes a low-battery dead controller mid-session without resetting the station timer,
+ * records its exact usage minutes, and moves it straight to Charging in Gear.
+ */
+export function freezeSessionController(params: {
+  station: Station;
+  assets: Asset[];
+  assetId: string;
+  now?: number;
+}): { station: Station; assets: Asset[]; ok: boolean; error?: string } {
+  const now = params.now ?? Date.now();
+  const { station, assetId } = params;
+  if (!station.activeSession) {
+    return { station, assets: params.assets, ok: false, error: 'No active session.' };
+  }
+  if (!station.activeSession.controllerAssetIds.includes(assetId)) {
+    return { station, assets: params.assets, ok: false, error: 'Controller not active on this station.' };
+  }
+  const usedMin = getControllerSessionMinutes(station.activeSession, assetId, now);
+  const nextAssignedAt = { ...(station.activeSession.controllerAssignedAt ?? {}) };
+  delete nextAssignedAt[assetId];
+  const nextFrozen = {
+    ...(station.activeSession.frozenControllers ?? {}),
+    [assetId]: now,
+  };
+  const freeDockSlot =
+    [1, 2, 3, 4, 5, 6].find(
+      (slot) => !params.assets.some((a) => a.id !== assetId && a.dockSlot === slot && a.status === 'Charging')
+    ) ?? null;
+
+  const target = params.assets.find((a) => a.id === assetId);
+  const nextStation: Station = {
+    ...station,
+    activeSession: {
+      ...station.activeSession,
+      controllerAssetIds: station.activeSession.controllerAssetIds.filter((id) => id !== assetId),
+      controllerAssignedAt: nextAssignedAt,
+      frozenControllers: nextFrozen,
+      swapHistory: [
+        ...station.activeSession.swapHistory,
+        {
+          at: now,
+          fromAssetId: assetId,
+          fromTag: target?.tag ?? assetId,
+          toAssetId: '',
+          toTag: 'Charging (OFF)',
+          reason: 'Low battery — frozen OFF',
+        },
+      ],
+    },
+  };
+  const nextAssets = params.assets.map((a) =>
+    a.id === assetId
+      ? {
+          ...a,
+          status: 'Charging' as const,
+          stationId: null,
+          dockSlot: freeDockSlot,
+          chargingStartedAt: now,
+          batteryPercent: Math.min(a.batteryPercent, 15),
+          continuousMinutes: 0,
+          totalUsageMinutes: a.totalUsageMinutes + usedMin,
+        }
+      : a
+  );
+  return { station: nextStation, assets: nextAssets, ok: true };
+}
+
+export function applyCompMinutes(station: Station, addMinutes: number): Station {
+  if (!station.activeSession) return station;
+  const delta = Math.round(Number.isFinite(addMinutes) ? addMinutes : 0);
+  const nextComp = Math.max(0, (station.activeSession.compMinutes ?? 0) + delta);
+  return {
+    ...station,
+    activeSession: {
+      ...station.activeSession,
+      compMinutes: nextComp,
+    },
+  };
+}
+
+export function updateDamageFee(station: Station, amount: number, note: string): Station {
+  if (!station.activeSession) return station;
+  const safeAmt = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
+  return {
+    ...station,
+    activeSession: {
+      ...station.activeSession,
+      damageFee: safeAmt,
+      damageNote: note.trim(),
+    },
+  };
+}
+

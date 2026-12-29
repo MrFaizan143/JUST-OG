@@ -4,6 +4,7 @@ import type {
   BrandingConfig,
   PaymentBreakdown,
   PaymentMode,
+  RoundingRule,
   SessionCartItem,
   TransactionRecord,
 } from './types';
@@ -78,6 +79,7 @@ export function calculateTimeCharge(params: {
   rawMinutes: number;
   hourlyRate: number;
   billingMode: BillingMode;
+  roundingRule?: RoundingRule;
   minCharge?: number;
   graceMinutes?: number;
   rewardMinutesApplied?: number;
@@ -89,14 +91,19 @@ export function calculateTimeCharge(params: {
   const grace = Math.max(0, Math.floor(safeNum(params.graceMinutes)));
   const minCharge = Math.max(0, safeNum(params.minCharge));
   const rate = Math.max(0, safeNum(params.hourlyRate));
+  const roundingRule: RoundingRule = params.roundingRule ?? 'exact';
 
   let billableMinutes = 0;
 
   if (netMinutes === 0) {
     billableMinutes = 0;
   } else if (params.billingMode === 'exact') {
-    // Exact-minute pro-rata: never silently round up
-    billableMinutes = netMinutes;
+    if (roundingRule === 'min5') {
+      billableMinutes = Math.ceil(netMinutes / 5) * 5;
+    } else {
+      // Exact-minute pro-rata: never silently round up
+      billableMinutes = netMinutes;
+    }
   } else if (params.billingMode === 'slab30') {
     const slab = 30;
     const remainder = netMinutes % slab;
@@ -121,7 +128,10 @@ export function calculateTimeCharge(params: {
   }
 
   const rawCharge = (billableMinutes / 60) * rate;
-  const roundedCharge = Math.round(safeNum(rawCharge)) || 0;
+  let roundedCharge = Math.round(safeNum(rawCharge)) || 0;
+  if (roundingRule === 'rs10' && roundedCharge > 0) {
+    roundedCharge = Math.ceil(roundedCharge / 10) * 10;
+  }
   const gamingCharge = rawMinutes > 0 && netMinutes > 0 ? Math.max(minCharge, roundedCharge) : 0;
 
   return {
@@ -133,9 +143,35 @@ export function calculateTimeCharge(params: {
   };
 }
 
+/**
+ * Computes transparent preset preview based on controller count × per-controller hourly rate.
+ */
+export function estimatePresetBill(params: {
+  minutes: number;
+  controllerCount: number;
+  hourlyRatePerController: number;
+  roundingRule?: RoundingRule;
+}): { minutes: number; controllerCount: number; rateTotal: number; estimatedTotal: number } {
+  const minutes = Math.max(0, Math.round(safeNum(params.minutes)));
+  const controllerCount = Math.max(1, Math.round(safeNum(params.controllerCount)));
+  const unitRate = Math.max(0, safeNum(params.hourlyRatePerController));
+  const rateTotal = Math.round(unitRate * controllerCount) || 0;
+  if (minutes === 0 || rateTotal === 0) {
+    return { minutes, controllerCount, rateTotal, estimatedTotal: 0 };
+  }
+  const billableMinutes =
+    params.roundingRule === 'min5' ? Math.ceil(minutes / 5) * 5 : minutes;
+  let total = Math.round((billableMinutes / 60) * rateTotal) || 0;
+  if (params.roundingRule === 'rs10' && total > 0) {
+    total = Math.ceil(total / 10) * 10;
+  }
+  return { minutes: billableMinutes, controllerCount, rateTotal, estimatedTotal: total };
+}
+
 export interface InvoiceTotals {
   gamingSubtotal: number;
   stockSubtotal: number;
+  damageFee: number;
   cogsTotal: number;
   grossSubtotal: number;
   discountAmount: number;
@@ -147,11 +183,13 @@ export interface InvoiceTotals {
 export function calculateInvoiceTotals(params: {
   gamingSubtotal: number;
   cart: SessionCartItem[];
+  damageFee?: number;
   discountPercent: number;
   gstEnabled: boolean;
   gstPercent: number;
 }): InvoiceTotals {
   const gamingSubtotal = Math.max(0, Math.round(safeNum(params.gamingSubtotal))) || 0;
+  const damageFee = Math.max(0, Math.round(safeNum(params.damageFee))) || 0;
   const stockSubtotal = Math.max(
     0,
     Math.round(
@@ -164,7 +202,7 @@ export function calculateInvoiceTotals(params: {
       params.cart.reduce((sum, item) => sum + Math.max(0, safeNum(item.qty)) * Math.max(0, safeNum(item.unitCostPrice)), 0)
     )
   ) || 0;
-  const grossSubtotal = gamingSubtotal + stockSubtotal;
+  const grossSubtotal = gamingSubtotal + stockSubtotal + damageFee;
   const clampedDiscount = Math.min(100, Math.max(0, safeNum(params.discountPercent)));
   const discountAmount = Math.round(grossSubtotal * (clampedDiscount / 100)) || 0;
   const taxableAmount = Math.max(0, grossSubtotal - discountAmount);
@@ -177,6 +215,7 @@ export function calculateInvoiceTotals(params: {
   return {
     gamingSubtotal,
     stockSubtotal,
+    damageFee,
     cogsTotal,
     grossSubtotal,
     discountAmount,
@@ -213,6 +252,7 @@ export function validateAndBuildPayment(params: {
   cashInput: number;
   upiInput: number;
   udhaarInput?: number;
+  prepaidInput?: number;
   utrRef: string;
   availablePrepaidMinutes: number;
   hourlyRate: number;
@@ -246,15 +286,55 @@ export function validateAndBuildPayment(params: {
     const cash = Math.max(0, Math.round(safeNum(params.cashInput))) || 0;
     const upi = Math.max(0, Math.round(safeNum(params.upiInput))) || 0;
     const udhaar = Math.max(0, Math.round(safeNum(params.udhaarInput))) || 0;
-    const sum = cash + upi + udhaar;
+    const prepaid = Math.max(0, Math.round(safeNum(params.prepaidInput))) || 0;
+    const rate = Math.max(0, safeNum(params.hourlyRate));
+    const maxPrepaidValue =
+      rate > 0
+        ? Math.round((Math.max(0, safeNum(params.availablePrepaidMinutes)) / 60) * rate) || 0
+        : 0;
+    const sum = cash + upi + udhaar + prepaid;
+    const prepaidMins = prepaid > 0 && rate > 0 ? Math.ceil((prepaid / rate) * 60) : 0;
+
+    if (prepaid > maxPrepaidValue) {
+      return {
+        ok: false,
+        error: `Prepaid wallet balance covers up to ${maxPrepaidValue}.`,
+        payment: {
+          ...empty,
+          cashAmount: cash,
+          upiAmount: upi,
+          udhaarAmount: udhaar,
+          prepaidValue: prepaid,
+          prepaidMinutesUsed: prepaidMins,
+        },
+      };
+    }
+
     if (sum !== total) {
       return {
         ok: false,
         error: `Split total (${sum}) must equal invoice total (${total}).`,
-        payment: { ...empty, cashAmount: cash, upiAmount: upi, udhaarAmount: udhaar },
+        payment: {
+          ...empty,
+          cashAmount: cash,
+          upiAmount: upi,
+          udhaarAmount: udhaar,
+          prepaidValue: prepaid,
+          prepaidMinutesUsed: prepaidMins,
+        },
       };
     }
-    return { ok: true, payment: { ...empty, cashAmount: cash, upiAmount: upi, udhaarAmount: udhaar } };
+    return {
+      ok: true,
+      payment: {
+        ...empty,
+        cashAmount: cash,
+        upiAmount: upi,
+        udhaarAmount: udhaar,
+        prepaidValue: prepaid,
+        prepaidMinutesUsed: prepaidMins,
+      },
+    };
   }
 
   // Prepaid Hour Pack mode: covers gaming minutes first; remainder settles via cash/UPI
@@ -308,6 +388,7 @@ export function buildReceiptPlainText(tx: TransactionRecord, branding: BrandingC
     const parts: string[] = [];
     if (tx.payment.cashAmount > 0) parts.push(`Cash ${formatMoney(tx.payment.cashAmount, c)}`);
     if (tx.payment.upiAmount > 0) parts.push(`UPI ${formatMoney(tx.payment.upiAmount, c)}`);
+    if (tx.payment.prepaidValue > 0) parts.push(`Prepaid ${formatMoney(tx.payment.prepaidValue, c)}`);
     if (tx.payment.udhaarAmount > 0) parts.push(`Udhaar ${formatMoney(tx.payment.udhaarAmount, c)}`);
     lines.push(`  ${parts.length ? parts.join(' + ') : `Cash ${formatMoney(0, c)}`}`);
     if (tx.payment.utrRef) lines.push(`  UTR: ${tx.payment.utrRef}`);

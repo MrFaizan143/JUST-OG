@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { X, Upload, RotateCcw, Sparkles } from 'lucide-react';
+import { X, Upload, RotateCcw, Sparkles, Fingerprint, Trash2 } from 'lucide-react';
 import { hashOwnerPin } from '../domain/ownerAuth';
-import type { BillingMode, BrandingConfig } from '../domain/types';
+import { checkBiometricSupport, enrollBiometricLock } from '../domain/webauthn';
+import type { AutoLockSeconds, BillingMode, BrandingConfig, RoundingRule } from '../domain/types';
 
 interface OnboardingModalProps {
   open: boolean;
@@ -29,6 +30,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [pinMsg, setPinMsg] = useState('');
+  const [bioSupport, setBioSupport] = useState<{ supported: boolean; reason?: string }>({ supported: false });
+  const [bioBusy, setBioBusy] = useState(false);
   const [blankName, setBlankName] = useState('My Game Lounge');
   const [blankCity, setBlankCity] = useState('');
   const [ps5Count, setPs5Count] = useState(4);
@@ -41,6 +44,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       setNewPin('');
       setConfirmPin('');
       setPinMsg('');
+      let alive = true;
+      checkBiometricSupport().then((info) => {
+        if (alive) setBioSupport(info);
+      });
+      return () => {
+        alive = false;
+      };
     }
   }, [open, branding]);
 
@@ -66,24 +76,83 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
     e.preventDefault();
     const billingChanged =
       draft.billingMode !== branding.billingMode ||
+      (draft.roundingRule ?? 'exact') !== (branding.roundingRule ?? 'exact') ||
+      (draft.voidGraceMinutes ?? 3) !== (branding.voidGraceMinutes ?? 3) ||
       draft.minCharge !== branding.minCharge ||
       draft.graceMinutes !== branding.graceMinutes ||
+      draft.gstEnabled !== branding.gstEnabled ||
+      draft.gstPercent !== branding.gstPercent ||
       draft.happyHourEnabled !== branding.happyHourEnabled ||
+      draft.happyHourStart !== branding.happyHourStart ||
+      draft.happyHourEnd !== branding.happyHourEnd ||
       draft.happyHourDiscountPercent !== branding.happyHourDiscountPercent ||
       draft.peakEnabled !== branding.peakEnabled ||
+      draft.peakStart !== branding.peakStart ||
+      draft.peakEnd !== branding.peakEnd ||
       draft.peakMultiplier !== branding.peakMultiplier ||
-      draft.staffMaxDiscountPercent !== branding.staffMaxDiscountPercent;
+      draft.staffMaxDiscountPercent !== branding.staffMaxDiscountPercent ||
+      (draft.autoLockSeconds ?? 0) !== (branding.autoLockSeconds ?? 0) ||
+      (draft.requirePinForTimerStop ?? true) !== (branding.requirePinForTimerStop ?? true);
 
     if (billingChanged && !isOwnerMode) {
-      onRequireOwner('Update billing rules', (reason) => {
+      onRequireOwner('Update billing & security rules', (reason) => {
         onSaveBranding({ ...draft, onboardingComplete: true }, reason);
         onClose();
       });
       return;
     }
 
-    onSaveBranding({ ...draft, onboardingComplete: true }, billingChanged ? 'Updated billing & rate rules' : undefined);
+    onSaveBranding({ ...draft, onboardingComplete: true }, billingChanged ? 'Updated billing & security rules' : undefined);
     onClose();
+  };
+
+  const handleEnrollBiometric = async () => {
+    const run = async (reason: string) => {
+      setBioBusy(true);
+      setPinMsg('');
+      try {
+        const res = await enrollBiometricLock(draft.loungeName || 'Owner Device');
+        if (!res.ok) {
+          setPinMsg(res.error);
+          return;
+        }
+        const next: BrandingConfig = {
+          ...draft,
+          biometricCredentialId: res.credentialId,
+          biometricLabel: res.label,
+        };
+        setDraft(next);
+        onSaveBranding(next, reason || 'Enrolled device biometric lock');
+        setPinMsg('Fingerprint / Face ID enrolled on this device.');
+      } finally {
+        setBioBusy(false);
+      }
+    };
+    if (!isOwnerMode) {
+      onRequireOwner('Enroll Fingerprint / Face ID', (reason) => {
+        void run(reason);
+      });
+    } else {
+      await run('Enrolled device biometric lock');
+    }
+  };
+
+  const handleRemoveBiometric = () => {
+    const run = (reason: string) => {
+      const next: BrandingConfig = {
+        ...draft,
+        biometricCredentialId: null,
+        biometricLabel: '',
+      };
+      setDraft(next);
+      onSaveBranding(next, reason || 'Removed biometric lock');
+      setPinMsg('Biometric unlock removed. PIN remains active.');
+    };
+    if (!isOwnerMode) {
+      onRequireOwner('Remove biometric lock', run);
+    } else {
+      run('Removed biometric lock');
+    }
   };
 
   const handleUpdatePin = async () => {
@@ -151,7 +220,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             {([
               { id: 'brand', label: 'Identity' },
               { id: 'billing', label: 'Billing & Hours' },
-              { id: 'security', label: 'Owner PIN' },
+              { id: 'security', label: 'Security & Biometrics' },
               { id: 'wizard', label: 'New Lounge / Reset' },
             ] as const).map((tab) => (
               <button
@@ -272,9 +341,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
           {section === 'billing' && (
             <div className="space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                 <div>
-                  <label htmlFor="cfg-billmode" className="block text-xs font-medium text-ink-muted mb-1.5">Time Calculation</label>
+                  <label htmlFor="cfg-billmode" className="block text-xs font-medium text-ink-muted mb-1.5">Time Mode</label>
                   <select
                     id="cfg-billmode"
                     value={draft.billingMode}
@@ -284,6 +353,19 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     <option value="exact">Exact-minute pro-rata</option>
                     <option value="slab30">30-minute slabs</option>
                     <option value="slab60">1-hour slabs</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="cfg-rounding" className="block text-xs font-medium text-ink-muted mb-1.5">Rounding Rule</label>
+                  <select
+                    id="cfg-rounding"
+                    value={draft.roundingRule ?? 'exact'}
+                    onChange={(e) => setDraft({ ...draft, roundingRule: e.target.value as RoundingRule })}
+                    className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm text-ink"
+                  >
+                    <option value="exact">Exact min</option>
+                    <option value="min5">Nearest 5 min (up)</option>
+                    <option value="rs10">{draft.currency}10 slab (up)</option>
                   </select>
                 </div>
                 <div>
@@ -299,18 +381,31 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label htmlFor="cfg-grace" className="block text-xs font-medium text-ink-muted mb-1.5">Slab Grace (min)</label>
+                  <label htmlFor="cfg-voidgrace" className="block text-xs font-medium text-ink-muted mb-1.5">Void Grace (min)</label>
                   <input
-                    id="cfg-grace"
+                    id="cfg-voidgrace"
                     type="number"
                     inputMode="numeric"
                     min={0}
-                    max={20}
-                    value={draft.graceMinutes}
-                    onChange={(e) => setDraft({ ...draft, graceMinutes: Math.max(0, Number(e.target.value) || 0) })}
+                    max={30}
+                    value={draft.voidGraceMinutes ?? 3}
+                    onChange={(e) => setDraft({ ...draft, voidGraceMinutes: Math.max(0, Math.min(30, Number(e.target.value) || 0)) })}
                     className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm font-mono tabular-nums text-ink"
                   />
                 </div>
+              </div>
+              <div className="flex items-center gap-3 text-xs text-ink-muted">
+                <label htmlFor="cfg-grace" className="shrink-0">Slab grace window (min):</label>
+                <input
+                  id="cfg-grace"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={20}
+                  value={draft.graceMinutes}
+                  onChange={(e) => setDraft({ ...draft, graceMinutes: Math.max(0, Math.min(20, Number(e.target.value) || 0)) })}
+                  className="w-20 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink"
+                />
               </div>
 
               <div className="border-t border-hairline pt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -391,47 +486,131 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           )}
 
           {section === 'security' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {draft.ownerPinIsDefault && (
                 <p className="text-xs badge-paused rounded-[12px] px-3.5 py-2.5 font-medium">
                   Default demo PIN (<span className="font-mono font-semibold">1234</span>) is active. Set your own 4–6 digit PIN before opening live.
                 </p>
               )}
-              <p className="text-sm text-ink-muted glass-well p-4">
-                Owner PIN is hashed locally with SHA-256 and never leaves this browser. Protected actions include receipt voids, payment edits, expense voids, rate edits, discount overrides above {draft.staffMaxDiscountPercent}%, and Z-Report closes.
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label htmlFor="pin-new" className="block text-xs font-medium text-ink-muted mb-1.5">New PIN (4–6 digits)</label>
-                  <input
-                    id="pin-new"
-                    type="password"
-                    inputMode="numeric"
-                    value={newPin}
-                    onChange={(e) => setNewPin(e.target.value)}
-                    className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm font-mono text-ink"
-                  />
+
+              {/* Counter Guard & Auto-Lock */}
+              <div className="glass-well rounded-[16px] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-ink">Counter Guard Auto-Lock</h3>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Locks controls after inactivity while keeping live timers and ₹ bills visible.
+                    </p>
+                  </div>
+                  <select
+                    aria-label="Auto-lock timer"
+                    value={draft.autoLockSeconds ?? 0}
+                    onChange={(e) => setDraft({ ...draft, autoLockSeconds: Number(e.target.value) as AutoLockSeconds })}
+                    className="rounded-full border border-hairline bg-surface-subtle px-3.5 py-2 text-xs font-medium text-ink"
+                  >
+                    <option value={0}>Manual only</option>
+                    <option value={30}>Auto-lock after 30s</option>
+                    <option value={60}>Auto-lock after 1m</option>
+                    <option value={120}>Auto-lock after 2m</option>
+                  </select>
                 </div>
-                <div>
-                  <label htmlFor="pin-confirm" className="block text-xs font-medium text-ink-muted mb-1.5">Confirm PIN</label>
+                <label className="flex items-center gap-2.5 text-xs font-medium text-ink cursor-pointer">
                   <input
-                    id="pin-confirm"
-                    type="password"
-                    inputMode="numeric"
-                    value={confirmPin}
-                    onChange={(e) => setConfirmPin(e.target.value)}
-                    className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm font-mono text-ink"
+                    type="checkbox"
+                    checked={draft.requirePinForTimerStop ?? true}
+                    onChange={(e) => setDraft({ ...draft, requirePinForTimerStop: e.target.checked })}
                   />
+                  Require Fingerprint / PIN before pausing, freezing, or cancelling running timers
+                </label>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    className="press-tactile h-9 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+                  >
+                    Save Counter Guard Rules
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleUpdatePin()}
-                className="press-tactile h-11 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
-              >
-                Update Owner PIN
-              </button>
-              {pinMsg && <p className="text-xs text-ink-muted">{pinMsg}</p>}
+
+              {/* WebAuthn Fingerprint / Face ID */}
+              <div className="glass-well rounded-[16px] p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Fingerprint className="w-4 h-4 text-ink mt-0.5 shrink-0" strokeWidth={1.8} />
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">Fingerprint / Face ID Unlock</h3>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        {draft.biometricCredentialId
+                          ? `Enrolled for ${draft.biometricLabel || 'this device'}. One-touch unlock active with PIN fallback.`
+                          : bioSupport.supported
+                            ? 'Use your device biometric sensor to unlock the counter and protected actions.'
+                            : bioSupport.reason || 'Unavailable on this browser — numeric PIN fallback stays active.'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={bioBusy || !bioSupport.supported}
+                    onClick={() => void handleEnrollBiometric()}
+                    className="press-tactile h-10 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  >
+                    {bioBusy ? 'Enrolling…' : draft.biometricCredentialId ? 'Re-enroll Biometric' : 'Enroll Fingerprint / Face ID'}
+                  </button>
+                  {draft.biometricCredentialId && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveBiometric}
+                      className="press-tactile h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink-muted hover:text-ink inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Owner PIN Update */}
+              <div className="space-y-3 pt-1">
+                <p className="text-xs text-ink-muted">
+                  Owner PIN is hashed locally with SHA-256. Always required as fallback and for receipt voids, rate edits, custom discounts above {draft.staffMaxDiscountPercent}%, exports/resets, and net ROI profit.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="pin-new" className="block text-xs font-medium text-ink-muted mb-1.5">New PIN (4–6 digits)</label>
+                    <input
+                      id="pin-new"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={newPin}
+                      onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
+                      className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm font-mono text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pin-confirm" className="block text-xs font-medium text-ink-muted mb-1.5">Confirm PIN</label>
+                    <input
+                      id="pin-confirm"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={confirmPin}
+                      onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
+                      className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2.5 text-sm font-mono text-ink"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleUpdatePin()}
+                  className="press-tactile h-10 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+                >
+                  Update Owner PIN
+                </button>
+              </div>
+              {pinMsg && <p className="text-xs text-ink-muted font-medium">{pinMsg}</p>}
             </div>
           )}
 
@@ -478,15 +657,19 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onStartBlankLounge({
-                      loungeName: blankName.trim() || 'My Game Lounge',
-                      cityAddress: blankCity.trim(),
-                      currency: draft.currency,
-                      ps5Count,
-                      pcCount,
-                      poolCount,
-                    });
-                    onClose();
+                    const run = () => {
+                      onStartBlankLounge({
+                        loungeName: blankName.trim() || 'My Game Lounge',
+                        cityAddress: blankCity.trim(),
+                        currency: draft.currency,
+                        ps5Count,
+                        pcCount,
+                        poolCount,
+                      });
+                      onClose();
+                    };
+                    if (!isOwnerMode) onRequireOwner('Launch fresh blank lounge (replaces current data)', run);
+                    else run();
                   }}
                   className="press-tactile h-10 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
                 >
@@ -500,13 +683,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   Reset Seeded Demo Data
                 </h3>
                 <p className="text-xs text-ink-muted">
-                  Restores sample stations, controllers, snack SKUs, customers, active campaigns, and 7-day sales history.
+                  Restores sample stations, controllers, snack SKUs, customers, active campaigns, and 7-day sales history. Protected by Owner Fingerprint / PIN.
                 </p>
                 <button
                   type="button"
                   onClick={() => {
-                    onResetDemo();
-                    onClose();
+                    const run = () => {
+                      onResetDemo();
+                      onClose();
+                    };
+                    if (!isOwnerMode) onRequireOwner('Reset all data to Demo Mode', run);
+                    else run();
                   }}
                   className="press-tactile h-10 px-4 rounded-full badge-danger text-xs font-semibold cursor-pointer"
                 >

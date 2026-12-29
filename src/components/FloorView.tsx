@@ -14,8 +14,13 @@ import {
   Ban,
   MoveRight,
   UserMinus,
+  Zap,
+  ZapOff,
+  BatteryWarning,
+  Gift,
+  ShieldAlert,
 } from 'lucide-react';
-import { calculateTimeCharge, generateCustomerToken } from '../domain/billing';
+import { calculateTimeCharge, estimatePresetBill, generateCustomerToken } from '../domain/billing';
 import { formatMoney, todayIsoDate } from '../domain/brand';
 import { formatTimerHMS, getElapsedMs, getRemainingMs } from '../domain/stations';
 import type {
@@ -77,6 +82,10 @@ interface FloorViewProps {
     mode: 'Cash' | 'UPI';
     note: string;
   }) => void;
+  onTogglePowerCut?: () => void;
+  onFreezeController?: (stationId: string, assetId: string) => void;
+  onApplyCompMinutes?: (stationId: string, minutes: number) => void;
+  onUpdateDamageFee?: (stationId: string, amount: number, note: string) => void;
   onOpenCheckout: (stationId: string) => void;
   reservedBySku?: Record<string, number>;
   quickStartTrigger?: number;
@@ -104,6 +113,10 @@ export const FloorView: React.FC<FloorViewProps> = ({
   onRemoveSessionController,
   onUpdatePlayerCount,
   onPartialPlayerSettle,
+  onTogglePowerCut,
+  onFreezeController,
+  onApplyCompMinutes,
+  onUpdateDamageFee,
   onOpenCheckout,
   reservedBySku = {},
   quickStartTrigger = 0,
@@ -112,6 +125,7 @@ export const FloorView: React.FC<FloorViewProps> = ({
   const [startTargetId, setStartTargetId] = useState<string | null>(null);
   const [startMode, setStartMode] = useState<SessionMode>('open');
   const [presetMins, setPresetMins] = useState(60);
+  const [customPresetOpen, setCustomPresetOpen] = useState(false);
   const [startName, setStartName] = useState('');
   const [startPhone, setStartPhone] = useState('');
   const [startPlayers, setStartPlayers] = useState(1);
@@ -127,12 +141,16 @@ export const FloorView: React.FC<FloorViewProps> = ({
   const [rateDraft, setRateDraft] = useState('');
   const [transferTargetId, setTransferTargetId] = useState('');
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const [cancelReason, setCancelReason] = useState('Wrong tap / walk-away');
+  const [cancelReason, setCancelReason] = useState('Wrong tap');
   const [partialMode, setPartialMode] = useState<'Cash' | 'UPI'>('Cash');
   const [partialConfirmOpen, setPartialConfirmOpen] = useState(false);
   const [addCtrlId, setAddCtrlId] = useState('');
+  const [damageDraft, setDamageDraft] = useState('');
+  const [damageNoteDraft, setDamageNoteDraft] = useState('');
 
   const c = branding.currency;
+  const powerCutActive = Boolean(branding.powerCutActive);
+  const graceVoidMins = Math.max(0, branding.voidGraceMinutes ?? 3);
 
   const readyControllers = useMemo(
     () =>
@@ -175,15 +193,20 @@ export const FloorView: React.FC<FloorViewProps> = ({
     return stations.reduce((sum, st) => {
       if (!st.activeSession) return sum;
       const mins = getElapsedMs(st.activeSession, nowMs) / 60000;
+      const comp = st.activeSession.compMinutes ?? 0;
       const gaming = calculateTimeCharge({
         rawMinutes: mins,
         hourlyRate: st.activeSession.hourlyRateSnapshot,
         billingMode: branding.billingMode,
+        roundingRule: branding.roundingRule,
         minCharge: branding.minCharge,
         graceMinutes: branding.graceMinutes,
+        rewardMinutesApplied: comp,
       }).gamingCharge;
+      const netGaming = Math.max(0, gaming - (st.activeSession.partialSettledAmount ?? 0));
       const snacks = st.activeSession.cart.reduce((s, i) => s + i.qty * i.unitSellPrice, 0);
-      return sum + gaming + snacks;
+      const damage = st.activeSession.damageFee ?? 0;
+      return sum + netGaming + snacks + damage;
     }, 0);
   }, [stations, nowMs, branding]);
 
@@ -271,6 +294,7 @@ export const FloorView: React.FC<FloorViewProps> = ({
     setStartTargetId(station.id);
     setStartMode('open');
     setPresetMins(60);
+    setCustomPresetOpen(false);
     setStartName('');
     setStartPhone('');
     setStartPlayers(1);
@@ -456,8 +480,40 @@ export const FloorView: React.FC<FloorViewProps> = ({
       </section>
       </div>
 
-      {/* Concentric Filter Bar & Quick Start */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Calm Amber Power Cut Banner */}
+      {powerCutActive && (
+        <div
+          role="status"
+          className="rounded-[18px] border border-amber-500/35 bg-amber-50/90 dark:bg-amber-500/12 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <ZapOff className="w-4 h-4" strokeWidth={1.9} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                Power Cut Active · All Timers Frozen
+              </div>
+              <div className="text-[11px] text-amber-800/80 dark:text-amber-200/70">
+                No outage minutes will be charged. Tap Resume All when power returns.
+              </div>
+            </div>
+          </div>
+          {onTogglePowerCut && (
+            <button
+              type="button"
+              onClick={onTogglePowerCut}
+              className="press-tactile inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <Zap className="w-3.5 h-3.5" strokeWidth={2} />
+              Resume All
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Concentric Filter Bar, Power Cut Toggle & Quick Start */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div
           className="inline-flex items-center gap-0.5 p-1 rounded-[12px] glass-card"
           role="tablist"
@@ -487,16 +543,42 @@ export const FloorView: React.FC<FloorViewProps> = ({
           ))}
         </div>
 
-        {firstOpenStation && (
-          <button
-            type="button"
-            onClick={() => openStartDialog(firstOpenStation)}
-            className="press-tactile inline-flex items-center gap-1.5 h-11 sm:h-9 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-medium hover:opacity-92 cursor-pointer whitespace-nowrap shadow-xs"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-            Quick Start {firstOpenStation.name}
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {onTogglePowerCut && (activeCount > 0 || powerCutActive) && (
+            <button
+              type="button"
+              onClick={onTogglePowerCut}
+              className={`press-tactile inline-flex items-center gap-1.5 h-11 sm:h-9 px-3.5 rounded-full border text-xs font-medium cursor-pointer whitespace-nowrap ${
+                powerCutActive
+                  ? 'bg-amber-600 text-white border-transparent shadow-xs'
+                  : 'border-amber-500/30 bg-amber-50/75 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-500/20'
+              }`}
+            >
+              {powerCutActive ? (
+                <>
+                  <Zap className="w-3.5 h-3.5" strokeWidth={1.9} />
+                  Resume All
+                </>
+              ) : (
+                <>
+                  <ZapOff className="w-3.5 h-3.5" strokeWidth={1.9} />
+                  Power Cut
+                </>
+              )}
+            </button>
+          )}
+
+          {firstOpenStation && (
+            <button
+              type="button"
+              onClick={() => openStartDialog(firstOpenStation)}
+              className="press-tactile inline-flex items-center gap-1.5 h-11 sm:h-9 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-medium hover:opacity-92 cursor-pointer whitespace-nowrap shadow-xs"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+              Quick Start {firstOpenStation.name}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Scan-First Station Cards: Matte Black Hero Active Card + Frosted Glass Cards */}
@@ -522,14 +604,20 @@ export const FloorView: React.FC<FloorViewProps> = ({
                   rawMinutes: elapsedMs / 60000,
                   hourlyRate: session.hourlyRateSnapshot,
                   billingMode: branding.billingMode,
+                  roundingRule: branding.roundingRule,
                   minCharge: branding.minCharge,
                   graceMinutes: branding.graceMinutes,
+                  rewardMinutesApplied: session.compMinutes ?? 0,
                 }).gamingCharge
+              : 0;
+            const netGamingBill = session
+              ? Math.max(0, gamingBill - (session.partialSettledAmount ?? 0))
               : 0;
             const snackBill = session
               ? session.cart.reduce((s, item) => s + item.qty * item.unitSellPrice, 0)
               : 0;
-            const liveBill = gamingBill + snackBill;
+            const damageFee = session?.damageFee ?? 0;
+            const liveBill = netGamingBill + snackBill + damageFee;
 
             const badgeClass = isFeatured
               ? 'bg-white/14 text-emerald-300'
@@ -568,6 +656,8 @@ export const FloorView: React.FC<FloorViewProps> = ({
                     type="button"
                     onClick={() => {
                       setRateDraft(String(station.hourlyRate));
+                      setDamageDraft(station.activeSession?.damageFee ? String(station.activeSession.damageFee) : '');
+                      setDamageNoteDraft(station.activeSession?.damageNote ?? '');
                       setSwapFeedback('');
                       onSelectStation(station.id);
                     }}
@@ -729,6 +819,8 @@ export const FloorView: React.FC<FloorViewProps> = ({
                         type="button"
                         onClick={() => {
                           setRateDraft(String(station.hourlyRate));
+                          setDamageDraft(station.activeSession?.damageFee ? String(station.activeSession.damageFee) : '');
+                          setDamageNoteDraft(station.activeSession?.damageNote ?? '');
                           setSwapFeedback('');
                           onSelectStation(station.id);
                         }}
@@ -829,24 +921,79 @@ export const FloorView: React.FC<FloorViewProps> = ({
                 ))}
               </div>
 
-              {startMode === 'preset' && (
-                <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                  {[30, 60, 90, 120, 180].map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setPresetMins(m)}
-                      className={`px-3.5 py-2 sm:py-1.5 rounded-full border text-xs font-mono tabular-nums cursor-pointer whitespace-nowrap shrink-0 ${
-                        presetMins === m
-                          ? 'bg-[#141518] dark:bg-white text-white dark:text-[#141518] border-transparent'
-                          : 'border-hairline bg-surface-subtle text-ink-muted hover:text-ink'
-                      }`}
-                    >
-                      {m}m
-                    </button>
-                  ))}
-                </div>
-              )}
+              {startMode === 'preset' && (() => {
+                const ctrlPreviewCount = Math.max(1, startCtrlIds.length || startPlayers);
+                const est = estimatePresetBill({
+                  minutes: presetMins,
+                  controllerCount: ctrlPreviewCount,
+                  hourlyRatePerController: startTarget.hourlyRate,
+                  roundingRule: branding.roundingRule,
+                });
+                const presetChips = [
+                  { mins: 30, label: '30m' },
+                  { mins: 45, label: '45m' },
+                  { mins: 60, label: '1h' },
+                  { mins: 90, label: '1.5h' },
+                  { mins: 120, label: '2h' },
+                ];
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {presetChips.map((chip) => (
+                        <button
+                          key={chip.mins}
+                          type="button"
+                          onClick={() => {
+                            setPresetMins(chip.mins);
+                            setCustomPresetOpen(false);
+                          }}
+                          className={`px-3 py-1.5 rounded-full border text-xs font-mono tabular-nums cursor-pointer whitespace-nowrap shrink-0 ${
+                            !customPresetOpen && presetMins === chip.mins
+                              ? 'bg-[#141518] dark:bg-white text-white dark:text-[#141518] border-transparent'
+                              : 'border-hairline bg-surface-subtle text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setCustomPresetOpen(true)}
+                        className={`px-3 py-1.5 rounded-full border text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                          customPresetOpen
+                            ? 'bg-[#141518] dark:bg-white text-white dark:text-[#141518] border-transparent'
+                            : 'border-hairline bg-surface-subtle text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        Custom
+                      </button>
+                    </div>
+                    {customPresetOpen && (
+                      <div className="flex items-center gap-2 text-xs">
+                        <label htmlFor="st-custom-min" className="text-ink-muted shrink-0">Minutes:</label>
+                        <input
+                          id="st-custom-min"
+                          type="number"
+                          inputMode="numeric"
+                          min={5}
+                          max={480}
+                          value={presetMins}
+                          onChange={(e) => setPresetMins(Math.max(5, Math.min(480, Number(e.target.value) || 15)))}
+                          className="w-24 rounded-full border border-hairline bg-surface-subtle px-3 py-1.5 text-center font-mono tabular-nums text-ink"
+                        />
+                      </div>
+                    )}
+                    <div className="glass-well px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-ink-muted font-mono tabular-nums truncate">
+                        {est.controllerCount} {est.controllerCount === 1 ? 'Ctrl' : 'Ctrls'} × {est.minutes}m @ {formatMoney(startTarget.hourlyRate, c)}/hr
+                      </span>
+                      <span className="font-mono tabular-nums font-semibold text-ink shrink-0">
+                        ≈ {formatMoney(est.estimatedTotal, c)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1283,22 +1430,39 @@ export const FloorView: React.FC<FloorViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Assigned controller chips with one-tap remove */}
+                    {/* Assigned controller chips with Low-Battery OFF (freeze to Charging) & Return to Ready */}
                     <div className="flex flex-wrap gap-1.5">
                       {selectedStation.activeSession.controllerAssetIds.map((cid) => {
                         const a = assets.find((x) => x.id === cid);
                         if (!a) return null;
                         return (
-                          <button
+                          <div
                             key={cid}
-                            type="button"
-                            onClick={() => onRemoveSessionController(selectedStation.id, cid)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-hairline bg-surface-subtle text-[11px] font-mono text-ink hover:border-hairline-strong cursor-pointer"
-                            title="Return controller to pool"
+                            className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full border border-hairline bg-surface-subtle text-[11px] font-mono text-ink"
                           >
-                            {a.tag}
-                            <X className="w-3 h-3 text-ink-subtle" />
-                          </button>
+                            <span>{a.tag}</span>
+                            {onFreezeController && (
+                              <button
+                                type="button"
+                                onClick={() => onFreezeController(selectedStation.id, cid)}
+                                title="Low battery — freeze OFF & send to Charging"
+                                aria-label={`Freeze dead controller ${a.tag} to charging`}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-semibold hover:bg-amber-500/25 cursor-pointer"
+                              >
+                                <BatteryWarning className="w-2.5 h-2.5" />
+                                OFF
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onRemoveSessionController(selectedStation.id, cid)}
+                              aria-label={`Return ${a.tag} to Ready`}
+                              title="Return controller to Ready pool"
+                              className="w-5 h-5 rounded-full hover:bg-ink/[0.08] flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3 h-3 text-ink-subtle" />
+                            </button>
+                          </div>
                         );
                       })}
                       {readyControllers.length > 0 && (
@@ -1340,8 +1504,10 @@ export const FloorView: React.FC<FloorViewProps> = ({
                         rawMinutes: getElapsedMs(s, nowMs) / 60000,
                         hourlyRate: s.hourlyRateSnapshot,
                         billingMode: branding.billingMode,
+                        roundingRule: branding.roundingRule,
                         minCharge: branding.minCharge,
                         graceMinutes: branding.graceMinutes,
+                        rewardMinutesApplied: s.compMinutes ?? 0,
                       }).gamingCharge;
                       const netUnpaid = Math.max(0, rawCharge - (s.partialSettledAmount ?? 0));
                       const share = Math.max(0, Math.round(netUnpaid / s.playerCount));
@@ -1442,52 +1608,178 @@ export const FloorView: React.FC<FloorViewProps> = ({
                     </div>
                   </section>
 
-                  {/* Walk-Away / Wrong-Tap Cancel (₹0 Void) */}
-                  <section className="space-y-2.5 border-t border-hairline pt-4">
-                    {!confirmCancelOpen ? (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmCancelOpen(true)}
-                        className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full text-xs font-medium text-danger border border-rose-500/20 hover:bg-rose-500/10 cursor-pointer"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        Cancel Walk-Away / Wrong Tap ({formatMoney(0, c)})
-                      </button>
-                    ) : (
-                      <div className="glass-well p-3 space-y-2.5 border-rose-500/30">
-                        <p className="text-xs font-medium text-danger">
-                          Cancel this session at {formatMoney(0, c)} and return controllers to Ready?
-                        </p>
-                        <input
-                          type="text"
-                          value={cancelReason}
-                          onChange={(e) => setCancelReason(e.target.value)}
-                          placeholder="Reason (logged in Audit Log)"
-                          className="w-full rounded-[10px] border border-hairline bg-surface-subtle px-3 py-2 text-xs text-ink"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onCancelSession(selectedStation.id, cancelReason.trim() || 'Walk-away / wrong tap');
-                              setConfirmCancelOpen(false);
-                              setCancelReason('Wrong tap / walk-away');
-                            }}
-                            className="h-9 px-4 rounded-full bg-rose-600 text-white text-xs font-semibold cursor-pointer"
-                          >
-                            Confirm {formatMoney(0, c)} Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmCancelOpen(false)}
-                            className="h-9 px-3 text-xs text-ink-muted cursor-pointer"
-                          >
-                            Keep Running
-                          </button>
+                  {/* Comp Minutes & Damage Fee Controls */}
+                  {(onApplyCompMinutes || onUpdateDamageFee) && (
+                    <section className="space-y-3 border-t border-hairline pt-4">
+                      {onApplyCompMinutes && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-ink-muted inline-flex items-center gap-1.5">
+                              <Gift className="w-3.5 h-3.5" strokeWidth={1.6} />
+                              Comp / Free Minutes
+                            </span>
+                            {(selectedStation.activeSession.compMinutes ?? 0) > 0 && (
+                              <span className="badge-running px-2 py-0.5 rounded-full text-[11px] font-mono tabular-nums">
+                                {selectedStation.activeSession.compMinutes}m free
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {[5, 10, 15].map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => onApplyCompMinutes(selectedStation.id, m)}
+                                className="press-tactile flex-1 h-9 sm:h-8 rounded-full border border-hairline bg-surface-subtle text-xs font-mono tabular-nums text-ink hover:border-hairline-strong cursor-pointer"
+                              >
+                                +{m}m
+                              </button>
+                            ))}
+                            {(selectedStation.activeSession.compMinutes ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onApplyCompMinutes(
+                                    selectedStation.id,
+                                    -(selectedStation.activeSession?.compMinutes ?? 0)
+                                  )
+                                }
+                                className="h-9 sm:h-8 px-3 rounded-full text-[11px] text-ink-muted hover:text-ink cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </section>
+                      )}
+
+                      {onUpdateDamageFee && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-ink-muted inline-flex items-center gap-1.5">
+                              <ShieldAlert className="w-3.5 h-3.5" strokeWidth={1.6} />
+                              Damage / Breakage Fee
+                            </span>
+                            {(selectedStation.activeSession.damageFee ?? 0) > 0 && (
+                              <span className="badge-danger px-2 py-0.5 rounded-full text-[11px] font-mono tabular-nums">
+                                +{formatMoney(selectedStation.activeSession.damageFee ?? 0, c)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 text-xs">
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={0}
+                              placeholder={`Fee (${c})`}
+                              value={damageDraft}
+                              onChange={(e) => setDamageDraft(e.target.value)}
+                              className="w-24 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-2 font-mono tabular-nums text-ink"
+                            />
+                            <input
+                              type="text"
+                              placeholder="e.g. Broken stick / spilled drink"
+                              value={damageNoteDraft}
+                              onChange={(e) => setDamageNoteDraft(e.target.value)}
+                              className="flex-1 min-w-0 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-2 text-ink"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateDamageFee(
+                                  selectedStation.id,
+                                  Math.max(0, Number(damageDraft) || 0),
+                                  damageNoteDraft
+                                )
+                              }
+                              className="h-9 px-3 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink hover:border-hairline-strong cursor-pointer shrink-0"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {/* Walk-Away / Wrong-Tap Cancel (₹0 Void) */}
+                  {(() => {
+                    const elapsedMinsNow = getElapsedMs(selectedStation.activeSession!, nowMs) / 60000;
+                    const inGrace = elapsedMinsNow <= graceVoidMins;
+                    return (
+                      <section className="space-y-2.5 border-t border-hairline pt-4">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className={inGrace ? 'badge-running px-2 py-0.5 rounded-full font-medium' : 'badge-paused px-2 py-0.5 rounded-full font-medium'}>
+                            {inGrace
+                              ? `Inside ${graceVoidMins}m grace · ${formatMoney(0, c)} void`
+                              : `Past ${graceVoidMins}m grace · Owner PIN`}
+                          </span>
+                          <span className="font-mono tabular-nums text-ink-subtle">
+                            {Math.floor(elapsedMinsNow)}m elapsed
+                          </span>
+                        </div>
+                        {!confirmCancelOpen ? (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCancelOpen(true)}
+                            className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full text-xs font-medium text-danger border border-rose-500/20 hover:bg-rose-500/10 cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            Cancel Walk-Away / Wrong Tap ({formatMoney(0, c)})
+                          </button>
+                        ) : (
+                          <div className="glass-well p-3 space-y-2.5 border-rose-500/30">
+                            <p className="text-xs font-medium text-danger">
+                              Cancel this session at {formatMoney(0, c)} and return controllers to Ready?
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {['Wrong tap', 'Walked out'].map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => setCancelReason(tag)}
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium border cursor-pointer ${
+                                    cancelReason === tag
+                                      ? 'bg-rose-600 text-white border-transparent'
+                                      : 'border-hairline bg-surface-subtle text-ink-muted hover:text-ink'
+                                  }`}
+                                >
+                                  {tag}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              value={cancelReason}
+                              onChange={(e) => setCancelReason(e.target.value)}
+                              placeholder="Reason (logged in Audit Log)"
+                              className="w-full rounded-[10px] border border-hairline bg-surface-subtle px-3 py-2 text-xs text-ink"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onCancelSession(selectedStation.id, cancelReason.trim() || 'Wrong tap');
+                                  setConfirmCancelOpen(false);
+                                  setCancelReason('Wrong tap');
+                                }}
+                                className="h-9 px-4 rounded-full bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Confirm {formatMoney(0, c)} Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelOpen(false)}
+                                className="h-9 px-3 text-xs text-ink-muted cursor-pointer"
+                              >
+                                Keep Running
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })()}
                 </>
               ) : (
                 <div className="glass-well p-5 space-y-4">

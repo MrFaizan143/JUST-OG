@@ -15,6 +15,8 @@ export type StationKind =
 export type StationStatus = 'Available' | 'Running' | 'Paused' | 'Maintenance';
 
 export type BillingMode = 'exact' | 'slab30' | 'slab60';
+export type RoundingRule = 'exact' | 'min5' | 'rs10';
+export type AutoLockSeconds = 0 | 30 | 60 | 120;
 
 export type AssetStatus = 'Ready' | 'In Session' | 'Charging' | 'Maintenance' | 'Retired';
 
@@ -59,6 +61,18 @@ export interface BrandingConfig {
   onboardingComplete: boolean;
   ownerPinHash: string;
   ownerPinIsDefault: boolean;
+  // Counter anti-tamper & biometrics
+  biometricCredentialId?: string | null;
+  biometricLabel?: string;
+  autoLockSeconds?: AutoLockSeconds;
+  requirePinForTimerStop?: boolean;
+  counterLocked?: boolean;
+  // Incident billing & Power Cut
+  roundingRule?: RoundingRule;
+  voidGraceMinutes?: number;
+  powerCutActive?: boolean;
+  powerCutAt?: number | null;
+  powerCutStationIds?: string[];
 }
 
 export interface SessionCartItem {
@@ -96,6 +110,10 @@ export interface ActiveSession {
   controllerAssetIds: string[];
   swapHistory: ControllerSwapRecord[];
   controllerAssignedAt?: Record<string, number>;
+  frozenControllers?: Record<string, number>; // assetId -> frozen timestamp (battery dead / OFF)
+  compMinutes?: number;
+  damageFee?: number;
+  damageNote?: string;
   partialSettledAmount?: number;
   partialSettledPlayers?: number;
   cart: SessionCartItem[];
@@ -162,6 +180,7 @@ export interface StockItem {
   lowStockThreshold: number;
   unit: string;
   soldQty: number;
+  photoUrl?: string | null;
 }
 
 export interface WastageLog {
@@ -311,7 +330,17 @@ export interface AuditLogEntry {
     | 'PAYMENT_EDIT'
     | 'EXPENSE_VOID'
     | 'STOCK_EDIT'
-    | 'PARTIAL_SETTLE';
+    | 'PARTIAL_SETTLE'
+    | 'POWER_CUT_FREEZE'
+    | 'POWER_CUT_RESUME'
+    | 'CONTROLLER_FREEZE'
+    | 'COMP_MINUTES'
+    | 'DAMAGE_FEE'
+    | 'COUNTER_LOCK'
+    | 'COUNTER_UNLOCK'
+    | 'BIOMETRIC_ENROLL'
+    | 'BIOMETRIC_REMOVE'
+    | 'ROI_UNLOCK';
   target: string;
   reason: string;
   detail: string;
@@ -371,6 +400,7 @@ export interface SetupPlannerState {
   includeSuggested: boolean;
   includeIgnorable: boolean;
   customQtyOverrides: Record<string, number>;
+  customPhotoOverrides?: Record<string, string>;
 }
 
 export interface LoungeDatabase {

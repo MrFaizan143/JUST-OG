@@ -10,8 +10,11 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
+  ImagePlus,
+  X,
 } from 'lucide-react';
 import { formatMoney } from '../domain/brand';
+import { compressImageToDataUrl, isSafeImageUrl } from '../domain/imageUtils';
 import { calculateSetupPlan, SETUP_TIER_META } from '../domain/setupPlanner';
 import type { RequirementBucket, SetupPlannerState, SetupTier } from '../domain/types';
 import { HardwareGlyph, PastelProgressBar } from './MicroCharts';
@@ -45,6 +48,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [bucketView, setBucketView] = useState<'All' | RequirementBucket>('All');
   const [converted, setConverted] = useState(false);
   const [showBurnTuning, setShowBurnTuning] = useState(false);
+  const [photoItem, setPhotoItem] = useState<{ id: string; name: string } | null>(null);
+  const [photoDraft, setPhotoDraft] = useState('');
+  const [photoError, setPhotoError] = useState('');
+  const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
 
   const calc = useMemo(() => calculateSetupPlan(planner), [planner]);
 
@@ -99,6 +106,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
     onConvertToLive(planner);
     setConverted(true);
     setTimeout(() => setConverted(false), 2600);
+  };
+
+  const handleSaveItemPhoto = (itemId: string, url: string | null) => {
+    const nextOverrides = { ...(planner.customPhotoOverrides ?? {}) };
+    if (url && isSafeImageUrl(url)) nextOverrides[itemId] = url;
+    else delete nextOverrides[itemId];
+    onChangePlanner({ ...planner, customPhotoOverrides: nextOverrides });
+    setBrokenPhotos((prev) => ({ ...prev, [itemId]: false }));
   };
 
   return (
@@ -330,9 +345,37 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 )}
               </div>
 
-              {/* Clean minimalist SVG product showcase well */}
-              <div className="glass-well rounded-[12px] py-4 sm:py-5 flex items-center justify-center relative">
-                <HardwareGlyph itemId={line.item.id} className="w-14 h-14 sm:w-16 sm:h-16" />
+              {/* Clean minimalist SVG or custom photo showcase well */}
+              <div className="glass-well rounded-[12px] h-24 sm:h-28 flex items-center justify-center relative overflow-hidden group">
+                {(() => {
+                  const customUrl = planner.customPhotoOverrides?.[line.item.id];
+                  if (customUrl && isSafeImageUrl(customUrl) && !brokenPhotos[line.item.id]) {
+                    return (
+                      <img
+                        src={customUrl}
+                        alt={line.item.name}
+                        className="w-full h-full object-cover"
+                        onError={() =>
+                          setBrokenPhotos((prev) => ({ ...prev, [line.item.id]: true }))
+                        }
+                      />
+                    );
+                  }
+                  return <HardwareGlyph itemId={line.item.id} className="w-14 h-14 sm:w-16 sm:h-16" />;
+                })()}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhotoItem({ id: line.item.id, name: line.item.name });
+                    setPhotoDraft(planner.customPhotoOverrides?.[line.item.id] ?? '');
+                    setPhotoError('');
+                  }}
+                  aria-label={`Set photo for ${line.item.name}`}
+                  title="Upload custom photo"
+                  className="absolute bottom-1.5 left-1.5 w-6 h-6 rounded-full bg-white/85 dark:bg-black/60 border border-hairline flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer opacity-75 group-hover:opacity-100"
+                >
+                  <ImagePlus className="w-3 h-3" strokeWidth={1.8} />
+                </button>
                 {isInCart && (
                   <span className="absolute top-2 right-2 w-5 h-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[10px] font-mono font-semibold flex items-center justify-center shadow-xs">
                     {line.qty}
@@ -535,6 +578,108 @@ export const SetupView: React.FC<SetupViewProps> = ({
               </button>
             </div>
           </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Setup Item Custom Photo Modal */}
+      {photoItem && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/35 backdrop-blur-xs sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPhotoItem(null)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = photoDraft.trim();
+              if (clean && !isSafeImageUrl(clean)) {
+                setPhotoError('Use an https:// URL or upload an image file.');
+                return;
+              }
+              handleSaveItemPhoto(photoItem.id, clean || null);
+              setPhotoItem(null);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-sheet w-full sm:max-w-sm rounded-t-[24px] sm:rounded-[24px] p-5 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-ink truncate">Photo · {photoItem.name}</h3>
+              <button
+                type="button"
+                onClick={() => setPhotoItem(null)}
+                aria-label="Close"
+                className="w-8 h-8 rounded-full bg-surface-subtle border border-hairline flex items-center justify-center text-ink-muted cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="glass-well rounded-[14px] h-32 flex items-center justify-center overflow-hidden">
+              {photoDraft && isSafeImageUrl(photoDraft) ? (
+                <img src={photoDraft} alt={photoItem.name} className="h-full w-full object-contain" />
+              ) : (
+                <HardwareGlyph itemId={photoItem.id} className="w-16 h-16" />
+              )}
+            </div>
+            <input
+              type="url"
+              value={photoDraft}
+              onChange={(e) => {
+                setPhotoDraft(e.target.value);
+                setPhotoError('');
+              }}
+              placeholder="Paste https:// image URL"
+              className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2 text-xs text-ink"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink cursor-pointer">
+                <ImagePlus className="w-3.5 h-3.5" />
+                Upload File
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setPhotoError('');
+                    const result = await compressImageToDataUrl(file);
+                    if (!result.ok) {
+                      setPhotoError(result.error);
+                      return;
+                    }
+                    setPhotoDraft(result.dataUrl);
+                  }}
+                />
+              </label>
+              {photoDraft && (
+                <button
+                  type="button"
+                  onClick={() => setPhotoDraft('')}
+                  className="h-9 px-3 text-xs text-danger cursor-pointer"
+                >
+                  Reset Icon
+                </button>
+              )}
+            </div>
+            {photoError && <p className="text-[11px] text-danger">{photoError}</p>}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPhotoItem(null)}
+                className="h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs text-ink-muted cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 h-10 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+              >
+                Save Photo
+              </button>
+            </div>
+          </form>
         </div>,
         document.body
       )}

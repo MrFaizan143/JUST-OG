@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react';
 import {
   MonitorPlay,
   Compass,
@@ -20,22 +20,26 @@ import {
   Play,
   Coffee,
   Wallet,
+  ShieldCheck,
 } from 'lucide-react';
 import { BrandMark } from './components/BrandMark';
 import { ThemeToggle } from './components/ThemeToggle';
 import { SkeletonView } from './components/SkeletonView';
-import { CommandPalette } from './components/CommandPalette';
-import { PinGateModal } from './components/PinGateModal';
-import { ReceiptModal } from './components/ReceiptModal';
-import { OnboardingModal } from './components/OnboardingModal';
 import { FloorView } from './components/FloorView';
-import { CheckoutDrawer, type CheckoutCompletionPayload } from './components/CheckoutDrawer';
-import { SetupView } from './components/SetupView';
-import { GearView } from './components/GearView';
-import { StockView } from './components/StockView';
-import { OffersView } from './components/OffersView';
-import { LedgerView } from './components/LedgerView';
-import { RoiView } from './components/RoiView';
+import { CounterLockOverlay } from './components/CounterLockOverlay';
+import type { CheckoutCompletionPayload } from './components/CheckoutDrawer';
+
+const SetupView = lazy(() => import('./components/SetupView').then((m) => ({ default: m.SetupView })));
+const GearView = lazy(() => import('./components/GearView').then((m) => ({ default: m.GearView })));
+const StockView = lazy(() => import('./components/StockView').then((m) => ({ default: m.StockView })));
+const OffersView = lazy(() => import('./components/OffersView').then((m) => ({ default: m.OffersView })));
+const LedgerView = lazy(() => import('./components/LedgerView').then((m) => ({ default: m.LedgerView })));
+const RoiView = lazy(() => import('./components/RoiView').then((m) => ({ default: m.RoiView })));
+const CheckoutDrawer = lazy(() => import('./components/CheckoutDrawer').then((m) => ({ default: m.CheckoutDrawer })));
+const ReceiptModal = lazy(() => import('./components/ReceiptModal').then((m) => ({ default: m.ReceiptModal })));
+const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+const OnboardingModal = lazy(() => import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal })));
+const PinGateModal = lazy(() => import('./components/PinGateModal').then((m) => ({ default: m.PinGateModal })));
 import {
   calculateTimeCharge,
   generateCustomerToken,
@@ -53,15 +57,20 @@ import { createSeedDatabase } from './domain/seed';
 import { buildLiveLoungeFromSetup } from './domain/setupPlanner';
 import {
   addSessionController,
+  applyCompMinutes,
   cancelStationSession,
   extendStationSession,
+  freezeAllStationsForPowerCut,
+  freezeSessionController,
   getControllerSessionMinutes,
   getElapsedMs,
   removeSessionController,
+  resumeAllStationsFromPowerCut,
   startStationSession,
   swapSessionController,
   togglePauseStation,
   transferStationSession,
+  updateDamageFee,
 } from './domain/stations';
 import type {
   Asset,
@@ -116,6 +125,13 @@ export default function App() {
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isOwnerMode, setIsOwnerMode] = useState(false);
+  const [counterLocked, setCounterLocked] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('justog-counter-locked') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [checkoutStationId, setCheckoutStationId] = useState<string | null>(null);
@@ -176,12 +192,26 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', syncVisibility);
   }, []);
 
-  // Load IndexedDB on boot
+  // Load IndexedDB on boot and preserve counter lock state across refreshes
   useEffect(() => {
     let active = true;
     loadDatabase().then((loaded) => {
       if (!active) return;
       setDb(loaded);
+      let storedLocked = false;
+      try {
+        storedLocked = localStorage.getItem('justog-counter-locked') === '1';
+      } catch {
+        // ignore
+      }
+      if (loaded.branding.counterLocked || storedLocked) {
+        setCounterLocked(true);
+        try {
+          localStorage.setItem('justog-counter-locked', '1');
+        } catch {
+          // ignore
+        }
+      }
     });
     return () => {
       active = false;
@@ -194,9 +224,10 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Global Ctrl/Cmd+K shortcut
+  // Global Ctrl/Cmd+K shortcut (blocked when Counter Guard is locked)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (counterLocked) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((open) => !open);
@@ -204,7 +235,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [counterLocked]);
 
   // Commit state updates + persist to IndexedDB
   const commit = useCallback((updater: (prev: LoungeDatabase) => LoungeDatabase) => {
@@ -233,6 +264,82 @@ export default function App() {
     },
     []
   );
+
+  const handleLockCounterNow = useCallback(() => {
+    setCounterLocked(true);
+    setIsOwnerMode(false);
+    setPaletteOpen(false);
+    setSettingsOpen(false);
+    setMoreSheetOpen(false);
+    setQuickSheetOpen(false);
+    setPinRequest(null);
+    setCheckoutStationId(null);
+    setSelectedStationId(null);
+    try {
+      localStorage.setItem('justog-counter-locked', '1');
+    } catch {
+      // ignore
+    }
+    commit((prev) => {
+      const audit = createAuditEntry({
+        actor: 'Staff',
+        action: 'COUNTER_LOCK',
+        target: 'Counter Guard',
+        reason: 'Screen locked',
+        detail: 'Controls locked behind Counter Guard overlay.',
+      });
+      return {
+        ...prev,
+        branding: { ...prev.branding, counterLocked: true },
+        auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+      };
+    });
+  }, [commit]);
+
+  const handleUnlockCounter = useCallback(
+    (method: 'biometric' | 'pin') => {
+      setCounterLocked(false);
+      setIsOwnerMode(true);
+      try {
+        localStorage.removeItem('justog-counter-locked');
+      } catch {
+        // ignore
+      }
+      commit((prev) => {
+        const audit = createAuditEntry({
+          actor: 'Owner',
+          action: 'COUNTER_UNLOCK',
+          target: 'Counter Guard',
+          reason: method === 'biometric' ? 'Fingerprint / Face ID' : 'Owner PIN',
+          detail: 'Counter Guard unlocked.',
+        });
+        return {
+          ...prev,
+          branding: { ...prev.branding, counterLocked: false },
+          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+        };
+      });
+      showToast(method === 'biometric' ? 'Unlocked with Biometrics' : 'Unlocked with PIN');
+    },
+    [commit, showToast]
+  );
+
+  // Inactivity Auto-Lock timer
+  useEffect(() => {
+    const secs = db?.branding.autoLockSeconds ?? 0;
+    if (!db || secs <= 0 || counterLocked) return;
+    let timer = window.setTimeout(handleLockCounterNow, secs * 1000);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(handleLockCounterNow, secs * 1000);
+    };
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'touchstart', 'wheel'];
+    events.forEach((ev) => window.addEventListener(ev, reset, { passive: true }));
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, reset));
+    };
+  }, [db, db?.branding.autoLockSeconds, counterLocked, handleLockCounterNow]);
 
   const handleToggleOwnerLock = useCallback(() => {
     if (isOwnerMode) {
@@ -278,12 +385,15 @@ export default function App() {
         rawMinutes: mins,
         hourlyRate: st.activeSession.hourlyRateSnapshot,
         billingMode: db.branding.billingMode,
+        roundingRule: db.branding.roundingRule,
         minCharge: db.branding.minCharge,
         graceMinutes: db.branding.graceMinutes,
+        rewardMinutesApplied: st.activeSession.compMinutes ?? 0,
       }).gamingCharge;
       const gaming = Math.max(0, rawGaming - (st.activeSession.partialSettledAmount ?? 0));
       const snacks = st.activeSession.cart.reduce((s, i) => s + i.qty * i.unitSellPrice, 0);
-      return sum + gaming + snacks;
+      const damage = st.activeSession.damageFee ?? 0;
+      return sum + gaming + snacks + damage;
     }, 0);
   }, [db, nowMs]);
 
@@ -351,14 +461,165 @@ export default function App() {
   const handleTogglePause = useCallback(
     (stationId: string) => {
       const snap = dbRef.current;
-      const wasRunning = snap?.stations.find((s) => s.id === stationId)?.status === 'Running';
-      commit((prev) => ({
-        ...prev,
-        stations: prev.stations.map((s) => (s.id === stationId ? togglePauseStation(s) : s)),
-      }));
-      showToast(wasRunning ? 'Session paused' : 'Session resumed', snap);
+      const target = snap?.stations.find((s) => s.id === stationId);
+      const wasRunning = target?.status === 'Running';
+      const execute = () => {
+        commit((prev) => ({
+          ...prev,
+          stations: prev.stations.map((s) => (s.id === stationId ? togglePauseStation(s) : s)),
+        }));
+        showToast(wasRunning ? 'Session paused' : 'Session resumed', snap);
+      };
+      if (snap?.branding.requirePinForTimerStop && !isOwnerMode) {
+        requireOwner(
+          wasRunning ? `Pause ${target?.name ?? 'session'}` : `Resume ${target?.name ?? 'session'}`,
+          execute,
+          false
+        );
+      } else {
+        execute();
+      }
     },
-    [commit, showToast]
+    [commit, isOwnerMode, requireOwner, showToast]
+  );
+
+  const handleTogglePowerCut = useCallback(() => {
+    const snap = dbRef.current;
+    if (!snap) return;
+    const isActive = Boolean(snap.branding.powerCutActive);
+    const now = Date.now();
+    if (!isActive) {
+      commit((prev) => {
+        const { stations, frozenIds } = freezeAllStationsForPowerCut(prev.stations, now);
+        const audit = createAuditEntry({
+          actor: isOwnerMode ? 'Owner' : 'Staff',
+          action: 'POWER_CUT_FREEZE',
+          target: 'All Running Stations',
+          reason: 'Power cut outage',
+          detail: `Froze ${frozenIds.length} running station(s) simultaneously.`,
+        });
+        return {
+          ...prev,
+          stations,
+          branding: {
+            ...prev.branding,
+            powerCutActive: true,
+            powerCutAt: now,
+            powerCutStationIds: frozenIds,
+          },
+          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+        };
+      });
+      showToast('Power Cut: All running timers frozen');
+    } else {
+      commit((prev) => {
+        const frozenIds = prev.branding.powerCutStationIds ?? [];
+        const stations = resumeAllStationsFromPowerCut(prev.stations, frozenIds, now);
+        const audit = createAuditEntry({
+          actor: isOwnerMode ? 'Owner' : 'Staff',
+          action: 'POWER_CUT_RESUME',
+          target: 'Frozen Stations',
+          reason: 'Power restored',
+          detail: `Resumed ${frozenIds.length || 'paused'} station(s) without charging outage duration.`,
+        });
+        return {
+          ...prev,
+          stations,
+          branding: {
+            ...prev.branding,
+            powerCutActive: false,
+            powerCutAt: null,
+            powerCutStationIds: [],
+          },
+          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+        };
+      });
+      showToast('Power restored: Timers resumed');
+    }
+  }, [commit, isOwnerMode, showToast]);
+
+  const handleFreezeController = useCallback(
+    (stationId: string, assetId: string) => {
+      let tag = assetId;
+      commit((prev) => {
+        const st = prev.stations.find((s) => s.id === stationId);
+        if (!st) return prev;
+        tag = prev.assets.find((a) => a.id === assetId)?.tag ?? assetId;
+        const res = freezeSessionController({ station: st, assets: prev.assets, assetId });
+        if (!res.ok) return prev;
+        const audit = createAuditEntry({
+          actor: isOwnerMode ? 'Owner' : 'Staff',
+          action: 'CONTROLLER_FREEZE',
+          target: `${st.name} · ${tag}`,
+          reason: 'Low battery — frozen OFF',
+          detail: `Moved ${tag} to Charging dock without resetting station timer.`,
+        });
+        return {
+          ...prev,
+          stations: prev.stations.map((s) => (s.id === stationId ? res.station : s)),
+          assets: res.assets,
+          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+        };
+      });
+      showToast(`${tag} turned OFF → Charging`);
+    },
+    [commit, isOwnerMode, showToast]
+  );
+
+  const handleApplyCompMinutes = useCallback(
+    (stationId: string, addMinutes: number) => {
+      const execute = (reason: string) => {
+        commit((prev) => {
+          const st = prev.stations.find((s) => s.id === stationId);
+          if (!st || !st.activeSession) return prev;
+          const updated = applyCompMinutes(st, addMinutes);
+          const audit = createAuditEntry({
+            actor: 'Owner',
+            action: 'COMP_MINUTES',
+            target: st.name,
+            reason: reason || (addMinutes >= 0 ? `Granted +${addMinutes}m comp time` : 'Cleared comp minutes'),
+            detail: `Comp balance: ${updated.activeSession?.compMinutes ?? 0}m`,
+          });
+          return {
+            ...prev,
+            stations: prev.stations.map((s) => (s.id === stationId ? updated : s)),
+            auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+          };
+        });
+        showToast(addMinutes >= 0 ? `Added +${addMinutes}m free comp` : 'Comp minutes cleared');
+      };
+      if (!isOwnerMode) requireOwner(addMinutes >= 0 ? `Grant +${addMinutes}m comp time` : 'Clear comp minutes', execute, true);
+      else execute(addMinutes >= 0 ? `Owner added +${addMinutes}m comp time` : 'Owner cleared comp minutes');
+    },
+    [commit, isOwnerMode, requireOwner, showToast]
+  );
+
+  const handleUpdateDamageFee = useCallback(
+    (stationId: string, amount: number, note: string) => {
+      const execute = (reason: string) => {
+        commit((prev) => {
+          const st = prev.stations.find((s) => s.id === stationId);
+          if (!st || !st.activeSession) return prev;
+          const updated = updateDamageFee(st, amount, note);
+          const audit = createAuditEntry({
+            actor: 'Owner',
+            action: 'DAMAGE_FEE',
+            target: st.name,
+            reason: reason || note || 'Damage / breakage fee',
+            detail: `Set damage fee to ${formatMoney(amount, prev.branding.currency)}`,
+          });
+          return {
+            ...prev,
+            stations: prev.stations.map((s) => (s.id === stationId ? updated : s)),
+            auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+          };
+        });
+        showToast(amount > 0 ? 'Damage fee saved' : 'Damage fee cleared');
+      };
+      if (!isOwnerMode) requireOwner('Set damage / breakage fee', execute, true);
+      else execute(note || 'Owner updated damage fee');
+    },
+    [commit, isOwnerMode, requireOwner, showToast]
   );
 
   const handleExtend = useCallback(
@@ -418,29 +679,41 @@ export default function App() {
       const snap = dbRef.current;
       const target = snap?.stations.find((s) => s.id === stationId);
       if (!target || !target.activeSession) return;
-      commit((prev) => {
-        const st = prev.stations.find((s) => s.id === stationId);
-        if (!st || !st.activeSession) return prev;
-        const cancelled = cancelStationSession(st, prev.assets);
-        if (!cancelled.ok) return prev;
-        const audit = createAuditEntry({
-          actor: isOwnerMode ? 'Owner' : 'Staff',
-          action: 'SESSION_CANCEL',
-          target: st.name,
-          reason: reason.trim() || 'Walk-away / wrong tap',
-          detail: `Cancelled active session at ₹0. Controllers returned to Ready.`,
+      const elapsedMins = getElapsedMs(target.activeSession) / 60000;
+      const graceMins = Math.max(0, snap?.branding.voidGraceMinutes ?? 3);
+      const execute = (auditReason: string) => {
+        commit((prev) => {
+          const st = prev.stations.find((s) => s.id === stationId);
+          if (!st || !st.activeSession) return prev;
+          const cancelled = cancelStationSession(st, prev.assets);
+          if (!cancelled.ok) return prev;
+          const audit = createAuditEntry({
+            actor: isOwnerMode || elapsedMins > graceMins ? 'Owner' : 'Staff',
+            action: 'SESSION_CANCEL',
+            target: st.name,
+            reason: auditReason.trim() || reason.trim() || 'Wrong tap',
+            detail: `Cancelled active session (${Math.floor(elapsedMins)}m) at ₹0. Controllers returned to Ready.`,
+          });
+          return {
+            ...prev,
+            stations: prev.stations.map((s) => (s.id === stationId ? cancelled.station : s)),
+            assets: cancelled.assets,
+            auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+          };
         });
-        return {
-          ...prev,
-          stations: prev.stations.map((s) => (s.id === stationId ? cancelled.station : s)),
-          assets: cancelled.assets,
-          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
-        };
-      });
-      setSelectedStationId((cur) => (cur === stationId ? null : cur));
-      showToast('Session cancelled (₹0)');
+        setSelectedStationId((cur) => (cur === stationId ? null : cur));
+        showToast('Session cancelled (₹0)');
+      };
+
+      const needsOwner =
+        !isOwnerMode && (elapsedMins > graceMins || Boolean(snap?.branding.requirePinForTimerStop));
+      if (needsOwner) {
+        requireOwner(`Void ${target.name} session (₹0)`, (r) => execute(r || reason), true);
+      } else {
+        execute(reason);
+      }
     },
-    [commit, isOwnerMode, showToast]
+    [commit, isOwnerMode, requireOwner, showToast]
   );
 
   const handleTransferSession = useCallback(
@@ -721,6 +994,7 @@ export default function App() {
           cashInput: payload.cashInput,
           upiInput: payload.upiInput,
           udhaarInput: payload.udhaarInput,
+          prepaidInput: payload.prepaidInput,
           utrRef: payload.utrRef,
           availablePrepaidMinutes: matched?.prepaidMinutes ?? 0,
           hourlyRate: session.hourlyRateSnapshot,
@@ -760,13 +1034,25 @@ export default function App() {
           payment: paymentCheck.payment,
           items: [
             {
-              label: `${station.name} (${payload.billableMinutes}m @ ${formatMoney(session.hourlyRateSnapshot, latest.branding.currency)}/hr)`,
+              label: `${station.name} (${payload.billableMinutes}m @ ${formatMoney(session.hourlyRateSnapshot, latest.branding.currency)}/hr)${(payload.compMinutesApplied ?? 0) > 0 ? ` · -${payload.compMinutesApplied}m comp` : ''}`,
               qty: 1,
               unitPrice: payload.gamingSubtotal,
               unitCost: 0,
               total: payload.gamingSubtotal,
               type: 'gaming',
             },
+            ...((payload.damageFee ?? 0) > 0
+              ? [
+                  {
+                    label: `Damage Fee${payload.damageNote ? ` · ${payload.damageNote}` : ''}`,
+                    qty: 1,
+                    unitPrice: payload.damageFee ?? 0,
+                    unitCost: 0,
+                    total: payload.damageFee ?? 0,
+                    type: 'gaming' as const,
+                  },
+                ]
+              : []),
             ...session.cart.map((item) => ({
               label: item.name,
               qty: item.qty,
@@ -1050,6 +1336,17 @@ export default function App() {
         stock: [...prev.stock, { ...item, id: `sku-${Date.now()}-${rand}`, soldQty: 0 }],
       }));
       showToast('SKU added');
+    },
+    [commit, showToast]
+  );
+
+  const handleUpdateSkuPhoto = useCallback(
+    (skuId: string, photoUrl: string | null) => {
+      commit((prev) => ({
+        ...prev,
+        stock: prev.stock.map((s) => (s.id === skuId ? { ...s, photoUrl } : s)),
+      }));
+      showToast(photoUrl ? 'Product photo saved' : 'Product photo removed');
     },
     [commit, showToast]
   );
@@ -1596,6 +1893,16 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={handleLockCounterNow}
+                  aria-label="Lock Counter Guard"
+                  title="Lock Counter Guard"
+                  className="press-tactile inline-flex items-center justify-center w-10 h-10 rounded-full border border-hairline bg-surface-subtle text-ink hover:border-hairline-strong cursor-pointer shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4" strokeWidth={1.8} />
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleToggleOwnerLock}
                   aria-label={isOwnerMode ? 'Lock to Staff Mode' : 'Unlock Owner Mode'}
                   className={`press-tactile inline-flex items-center gap-1.5 h-10 px-4 rounded-full border text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
@@ -1636,6 +1943,15 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={handleLockCounterNow}
+                    aria-label="Lock Counter Guard"
+                    title="Lock Counter Guard"
+                    className="press-tactile inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-subtle border border-hairline text-ink cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" strokeWidth={1.8} />
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleToggleOwnerLock}
                     aria-label={isOwnerMode ? 'Lock to Staff Mode' : 'Unlock Owner Mode'}
                     className={`press-tactile inline-flex items-center gap-1.5 h-10 px-3.5 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap ${
@@ -1656,7 +1972,7 @@ export default function App() {
               {!db ? (
                 <SkeletonView />
               ) : (
-                <>
+                <Suspense fallback={<SkeletonView />}>
                   {activeTab === 'floor' && (
                     <FloorView
                       stations={db.stations}
@@ -1681,6 +1997,10 @@ export default function App() {
                       onRemoveSessionController={handleRemoveSessionController}
                       onUpdatePlayerCount={handleUpdatePlayerCount}
                       onPartialPlayerSettle={handlePartialPlayerSettle}
+                      onTogglePowerCut={handleTogglePowerCut}
+                      onFreezeController={handleFreezeController}
+                      onApplyCompMinutes={handleApplyCompMinutes}
+                      onUpdateDamageFee={handleUpdateDamageFee}
                       onOpenCheckout={(id) => setCheckoutStationId(id)}
                       quickStartTrigger={quickStartTrigger}
                     />
@@ -1713,6 +2033,7 @@ export default function App() {
                       currency={db.branding.currency}
                       reservedBySku={reservedBySku}
                       onAddSku={handleAddSku}
+                      onUpdateSkuPhoto={handleUpdateSkuPhoto}
                       onRestock={handleRestock}
                       onLogWastage={handleLogWastage}
                       onWalkInSale={handleWalkInSale}
@@ -1731,9 +2052,10 @@ export default function App() {
                         }))
                       }
                       onCreateCampaign={(cmp) => {
+                        const rand = Math.random().toString(36).slice(2, 5);
                         commit((prev) => ({
                           ...prev,
-                          campaigns: [{ id: `cmp-${Date.now()}`, ...cmp, active: true, redemptions: 0 }, ...prev.campaigns],
+                          campaigns: [{ id: `cmp-${Date.now()}-${rand}`, ...cmp, active: true, redemptions: 0 }, ...prev.campaigns],
                         }))
                         showToast('Campaign created');
                       }}
@@ -1751,21 +2073,22 @@ export default function App() {
                       }
                       onSellPrepaidPack={({ customerId, tier, method }: { customerId: string; tier: MembershipTier; method: 'Cash' | 'UPI' | 'Card' }) => {
                         const now = Date.now();
+                        const rand = Math.random().toString(36).slice(2, 5);
                         commit((prev) => {
                           const cust = prev.customers.find((c) => c.id === customerId);
                           if (!cust) return prev;
                           const pay = validateAndBuildPayment({
                             mode: method,
                             grandTotal: tier.packPrice,
-                            cashInput: tier.packPrice,
-                            upiInput: 0,
+                            cashInput: method === 'Cash' ? tier.packPrice : 0,
+                            upiInput: method === 'UPI' ? tier.packPrice : 0,
                             utrRef: '',
                             availablePrepaidMinutes: 0,
                             hourlyRate: 0,
                             billableMinutes: 0,
                           }).payment;
                           const tx: TransactionRecord = {
-                            id: `tx-pk-${now}`,
+                            id: `tx-pk-${now}-${rand}`,
                             receiptNo: `JOG-${prev.receiptSequence}`,
                             createdAt: now,
                             type: 'pack',
@@ -1809,6 +2132,7 @@ export default function App() {
                       }}
                       onSettleUdhaar={({ customerId, amount, method, utrNote }) => {
                         const now = Date.now();
+                        const rand = Math.random().toString(36).slice(2, 5);
                         commit((prev) => {
                           const cust = prev.customers.find((c) => c.id === customerId);
                           if (!cust) return prev;
@@ -1819,7 +2143,7 @@ export default function App() {
                             ),
                             settlements: [
                               {
-                                id: `set-${now}`,
+                                id: `set-${now}-${rand}`,
                                 customerId: cust.id,
                                 customerName: cust.name,
                                 customerToken: cust.token,
@@ -1837,6 +2161,7 @@ export default function App() {
                       }}
                       onAddCustomer={({ name, phone }) => {
                         const norm = normalizePhone(phone);
+                        const rand = Math.random().toString(36).slice(2, 5);
                         commit((prev) => {
                           if (prev.customers.some((c) => normalizePhone(c.phone) === norm)) return prev;
                           const now = Date.now();
@@ -1844,7 +2169,7 @@ export default function App() {
                             ...prev,
                             customers: [
                               {
-                                id: `cust-${now}`,
+                                id: `cust-${now}-${rand}`,
                                 token: generateCustomerToken(norm),
                                 name,
                                 phone: norm,
@@ -1878,11 +2203,12 @@ export default function App() {
                       }}
                       onAddExpense={(params: { title: string; category: string; kind: ExpenseKind; amount: number; paymentMethod: ExpensePaymentMethod; isMonthlyTemplate: boolean }) => {
                         const snap = dbRef.current;
+                        const rand = Math.random().toString(36).slice(2, 5);
                         commit((prev) => ({
                           ...prev,
                           expenses: [
                             {
-                              id: `exp-${Date.now()}`,
+                              id: `exp-${Date.now()}-${rand}`,
                               ...params,
                               date: todayIsoDate(),
                               notes: '',
@@ -1905,8 +2231,16 @@ export default function App() {
                       onRequireOwner={requireOwner}
                     />
                   )}
-                  {activeTab === 'roi' && <RoiView db={db} />}
-                </>
+                  {activeTab === 'roi' && (
+                    <RoiView
+                      db={db}
+                      isOwnerMode={isOwnerMode}
+                      onUnlockNetProfit={() =>
+                        requireOwner('Unlock Operating Net Profit', () => showToast('Net profit revealed'), false)
+                      }
+                    />
+                  )}
+                </Suspense>
               )}
             </main>
           </div>
@@ -2149,57 +2483,79 @@ export default function App() {
         </div>
       )}
 
-      {/* Modals & Sheets */}
+      {/* Modals & Sheets (mounted lazily only when opened) */}
       {db && (
-        <>
-          <CheckoutDrawer
-            station={checkoutStation}
-            branding={db.branding}
-            customers={db.customers}
-            memberships={db.memberships}
-            activeCampaign={activeCampaign}
-            isOwnerMode={isOwnerMode}
-            onClose={() => setCheckoutStationId(null)}
-            onComplete={handleCompleteCheckout}
-            onRequireOwner={requireOwner}
-          />
-          <ReceiptModal
-            transaction={receiptTx}
-            branding={db.branding}
-            onClose={() => setReceiptTx(null)}
-          />
-          <CommandPalette
-            open={paletteOpen}
-            stations={db.stations}
-            isOwnerMode={isOwnerMode}
-            onClose={() => setPaletteOpen(false)}
-            onNavigate={(tab) => setActiveTab(tab)}
-            onOpenStation={(id) => setSelectedStationId(id)}
-            onToggleTheme={triggerThemeToggle}
-            onToggleOwnerLock={handleToggleOwnerLock}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
-          <OnboardingModal
-            open={settingsOpen}
-            branding={db.branding}
-            isOwnerMode={isOwnerMode}
-            onClose={() => setSettingsOpen(false)}
-            onSaveBranding={handleSaveBranding}
-            onResetDemo={() => void handleResetDemo()}
-            onStartBlankLounge={(cfg) => void handleStartBlankLounge(cfg)}
-            onRequireOwner={requireOwner}
-          />
-          <PinGateModal
-            open={Boolean(pinRequest)}
-            title={pinRequest?.title}
-            description={pinRequest?.description}
-            ownerPinHash={db.branding.ownerPinHash}
-            isDefaultPin={db.branding.ownerPinIsDefault}
-            requireReason={pinRequest?.requireReason}
-            onClose={() => setPinRequest(null)}
-            onVerified={(reason) => pinRequest?.onApproved(reason)}
-          />
-        </>
+        <Suspense fallback={null}>
+          {checkoutStation && (
+            <CheckoutDrawer
+              station={checkoutStation}
+              branding={db.branding}
+              customers={db.customers}
+              memberships={db.memberships}
+              activeCampaign={activeCampaign}
+              isOwnerMode={isOwnerMode}
+              onClose={() => setCheckoutStationId(null)}
+              onComplete={handleCompleteCheckout}
+              onRequireOwner={requireOwner}
+            />
+          )}
+          {receiptTx && (
+            <ReceiptModal
+              transaction={receiptTx}
+              branding={db.branding}
+              onClose={() => setReceiptTx(null)}
+            />
+          )}
+          {paletteOpen && (
+            <CommandPalette
+              open={paletteOpen}
+              stations={db.stations}
+              isOwnerMode={isOwnerMode}
+              onClose={() => setPaletteOpen(false)}
+              onNavigate={(tab) => setActiveTab(tab)}
+              onOpenStation={(id) => setSelectedStationId(id)}
+              onToggleTheme={triggerThemeToggle}
+              onToggleOwnerLock={handleToggleOwnerLock}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+          {settingsOpen && (
+            <OnboardingModal
+              open={settingsOpen}
+              branding={db.branding}
+              isOwnerMode={isOwnerMode}
+              onClose={() => setSettingsOpen(false)}
+              onSaveBranding={handleSaveBranding}
+              onResetDemo={() => void handleResetDemo()}
+              onStartBlankLounge={(cfg) => void handleStartBlankLounge(cfg)}
+              onRequireOwner={requireOwner}
+            />
+          )}
+          {pinRequest && (
+            <PinGateModal
+              open={Boolean(pinRequest)}
+              title={pinRequest?.title}
+              description={pinRequest?.description}
+              ownerPinHash={db.branding.ownerPinHash}
+              isDefaultPin={db.branding.ownerPinIsDefault}
+              biometricCredentialId={db.branding.biometricCredentialId}
+              requireReason={pinRequest?.requireReason}
+              onClose={() => setPinRequest(null)}
+              onVerified={(reason) => pinRequest?.onApproved(reason)}
+            />
+          )}
+        </Suspense>
+      )}
+
+      {/* Counter Guard Full-Screen Frosted Lock Overlay */}
+      {db && counterLocked && (
+        <CounterLockOverlay
+          open={counterLocked}
+          stations={db.stations}
+          branding={db.branding}
+          nowMs={nowMs}
+          onUnlock={handleUnlockCounter}
+        />
       )}
 
       {/* Subtle Frosted Toast Confirmation with 4-second Undo */}

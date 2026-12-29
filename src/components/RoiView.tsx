@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { computeAnalytics } from '../domain/analytics';
 import { formatMoney } from '../domain/brand';
 import type { LoungeDatabase } from '../domain/types';
@@ -6,9 +7,15 @@ import { PastelProgressBar } from './MicroCharts';
 
 interface RoiViewProps {
   db: LoungeDatabase;
+  isOwnerMode?: boolean;
+  onUnlockNetProfit?: () => void;
 }
 
-export const RoiView: React.FC<RoiViewProps> = ({ db }) => {
+export const RoiView: React.FC<RoiViewProps> = ({
+  db,
+  isOwnerMode = true,
+  onUnlockNetProfit,
+}) => {
   const c = db.branding.currency;
   const stats = useMemo(
     () =>
@@ -62,9 +69,16 @@ export const RoiView: React.FC<RoiViewProps> = ({ db }) => {
     },
     {
       title: 'Operating Net Profit',
-      value: formatMoney(stats.netProfit, c),
-      sub: `Fixed/mo ${formatMoney(stats.fixedMonthlyCosts, c)}`,
-      accent: stats.netProfit >= 0 ? 'text-ok' : 'text-danger',
+      value: isOwnerMode ? formatMoney(stats.netProfit, c) : '••••',
+      sub: isOwnerMode
+        ? `Fixed/mo ${formatMoney(stats.fixedMonthlyCosts, c)}`
+        : 'Owner lock · Tap to reveal',
+      accent: !isOwnerMode
+        ? 'text-ink-subtle'
+        : stats.netProfit >= 0
+          ? 'text-ok'
+          : 'text-danger',
+      locked: !isOwnerMode,
     },
   ];
 
@@ -92,7 +106,19 @@ export const RoiView: React.FC<RoiViewProps> = ({ db }) => {
       <section className="hidden sm:grid grid-cols-2 lg:grid-cols-4 gap-4">
         {kpiCards.map((k) => (
           <div key={k.title} className="glass-card rounded-[20px] p-4 space-y-1.5">
-            <div className="text-xs font-medium text-ink-muted">{k.title}</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-medium text-ink-muted">{k.title}</div>
+              {'locked' in k && k.locked && onUnlockNetProfit && (
+                <button
+                  type="button"
+                  onClick={onUnlockNetProfit}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-subtle border border-hairline text-[10px] font-medium text-ink hover:border-hairline-strong cursor-pointer"
+                >
+                  <Lock className="w-2.5 h-2.5" strokeWidth={2} />
+                  Unlock
+                </button>
+              )}
+            </div>
             <div className={`font-mono tabular-nums text-2xl font-semibold ${k.accent}`}>
               {k.value}
             </div>
@@ -107,7 +133,19 @@ export const RoiView: React.FC<RoiViewProps> = ({ db }) => {
       <section className="snap-strip gap-3 -mx-3 px-3 pb-1" aria-label="ROI KPIs">
         {kpiCards.map((k) => (
           <div key={k.title} className="glass-card rounded-[20px] p-4 w-[66vw] max-w-[240px] space-y-1.5">
-            <div className="text-xs font-medium text-ink-muted">{k.title}</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-medium text-ink-muted">{k.title}</div>
+              {'locked' in k && k.locked && onUnlockNetProfit && (
+                <button
+                  type="button"
+                  onClick={onUnlockNetProfit}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-subtle border border-hairline text-[10px] font-medium text-ink cursor-pointer"
+                >
+                  <Lock className="w-2.5 h-2.5" strokeWidth={2} />
+                  Unlock
+                </button>
+              )}
+            </div>
             <div className={`font-mono tabular-nums text-xl font-semibold ${k.accent}`}>
               {k.value}
             </div>

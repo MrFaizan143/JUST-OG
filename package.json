@@ -1,14 +1,20 @@
 {
-  "name": "react-example",
+  "name": "justog-lounge-os",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Local-first Game Zone Incubator & Lounge Management OS with setup planning, live station timers, controller tracking, tuck-shop COGS, offers, Z-Reports, and ROI analytics.",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/domain/domain.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -30,10 +30,14 @@ export interface CheckoutCompletionPayload {
   discountPercent: number;
   discountReason: string;
   rewardMinutesApplied: number;
+  compMinutesApplied?: number;
+  damageFee?: number;
+  damageNote?: string;
   paymentMode: PaymentMode;
   cashInput: number;
   upiInput: number;
   udhaarInput: number;
+  prepaidInput?: number;
   utrRef: string;
   rawMinutes: number;
   billableMinutes: number;
@@ -76,6 +80,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
   const [cashSplit, setCashSplit] = useState(0);
   const [upiSplit, setUpiSplit] = useState(0);
   const [udhaarSplit, setUdhaarSplit] = useState(0);
+  const [prepaidSplit, setPrepaidSplit] = useState(0);
   const [utrRef, setUtrRef] = useState('');
   const [customDiscount, setCustomDiscount] = useState(0);
   const [applyRewardMinutes, setApplyRewardMinutes] = useState(true);
@@ -99,6 +104,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
       setPhone(station.activeSession.customerPhone);
       setPaymentMode('Cash');
       setUdhaarSplit(0);
+      setPrepaidSplit(0);
       setUtrRef('');
       setCustomDiscount(0);
       setApplyRewardMinutes(true);
@@ -136,8 +142,13 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
   );
 
   const rawMinutes = session ? frozenMinutes : 0;
+  const compMinutes = Math.max(0, Math.round(session?.compMinutes ?? 0));
+  const compApplied = Math.min(compMinutes, rawMinutes);
+  const remainingAfterComp = Math.max(0, rawMinutes - compApplied);
   const availableReward = matchedCustomer?.freeRewardMinutes ?? 0;
-  const rewardApplied = applyRewardMinutes ? Math.min(availableReward, rawMinutes) : 0;
+  const rewardApplied = applyRewardMinutes ? Math.min(availableReward, remainingAfterComp) : 0;
+  const damageFee = Math.max(0, Math.round(session?.damageFee ?? 0));
+  const damageNote = session?.damageNote ?? '';
 
   const timeCalc = useMemo(() => {
     if (!session) {
@@ -147,11 +158,12 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
       rawMinutes,
       hourlyRate: session.hourlyRateSnapshot,
       billingMode: branding.billingMode,
+      roundingRule: branding.roundingRule,
       minCharge: branding.minCharge,
       graceMinutes: branding.graceMinutes,
-      rewardMinutesApplied: rewardApplied,
+      rewardMinutesApplied: compApplied + rewardApplied,
     });
-  }, [session, rawMinutes, branding, rewardApplied]);
+  }, [session, rawMinutes, branding, compApplied, rewardApplied]);
 
   const effectiveDiscount = Math.max(membershipInfo.discountPercent, customDiscount);
   const discountReason =
@@ -166,16 +178,22 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
 
   const totals = useMemo(() => {
     if (!session) {
-      return { gamingSubtotal: 0, stockSubtotal: 0, cogsTotal: 0, grossSubtotal: 0, discountAmount: 0, taxableAmount: 0, gstAmount: 0, grandTotal: 0 };
+      return { gamingSubtotal: 0, stockSubtotal: 0, damageFee: 0, cogsTotal: 0, grossSubtotal: 0, discountAmount: 0, taxableAmount: 0, gstAmount: 0, grandTotal: 0 };
     }
     return calculateInvoiceTotals({
       gamingSubtotal: netGamingSubtotal,
       cart: session.cart,
+      damageFee,
       discountPercent: effectiveDiscount,
       gstEnabled: branding.gstEnabled,
       gstPercent: branding.gstPercent,
     });
-  }, [session, netGamingSubtotal, effectiveDiscount, branding]);
+  }, [session, netGamingSubtotal, damageFee, effectiveDiscount, branding]);
+
+  const maxPrepaidWalletValue =
+    session && (matchedCustomer?.prepaidMinutes ?? 0) > 0 && session.hourlyRateSnapshot > 0
+      ? Math.round(((matchedCustomer?.prepaidMinutes ?? 0) / 60) * session.hourlyRateSnapshot)
+      : 0;
 
   useEffect(() => {
     if (paymentMode === 'Split') {
@@ -183,6 +201,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
       setCashSplit(half);
       setUpiSplit(totals.grandTotal - half);
       setUdhaarSplit(0);
+      setPrepaidSplit(0);
     }
   }, [paymentMode, totals.grandTotal]);
 
@@ -219,6 +238,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
       cashInput: cashSplit,
       upiInput: upiSplit,
       udhaarInput: udhaarSplit,
+      prepaidInput: prepaidSplit,
       utrRef,
       availablePrepaidMinutes: matchedCustomer?.prepaidMinutes ?? 0,
       hourlyRate: session.hourlyRateSnapshot,
@@ -250,10 +270,14 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
           discountPercent: effectiveDiscount,
           discountReason,
           rewardMinutesApplied: rewardApplied,
+          compMinutesApplied: compApplied,
+          damageFee,
+          damageNote,
           paymentMode,
           cashInput: cashSplit,
           upiInput: upiSplit,
           udhaarInput: udhaarSplit,
+          prepaidInput: prepaidSplit,
           utrRef,
           rawMinutes,
           billableMinutes: timeCalc.billableMinutes,
@@ -411,11 +435,25 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
                     {formatMoney(timeCalc.gamingCharge, c)}
                   </span>
                 </div>
+                {compApplied > 0 && (
+                  <div className="flex justify-between gap-3 text-ok text-xs">
+                    <span>Comp / free minutes</span>
+                    <span className="font-mono tabular-nums shrink-0">-{compApplied}m</span>
+                  </div>
+                )}
                 {partialSettled > 0 && (
                   <div className="flex justify-between gap-3 text-ok text-xs">
                     <span>Already paid (early leaving player{session.partialSettledPlayers && session.partialSettledPlayers > 1 ? 's' : ''})</span>
                     <span className="font-mono tabular-nums shrink-0">
                       -{formatMoney(partialSettled, c)}
+                    </span>
+                  </div>
+                )}
+                {damageFee > 0 && (
+                  <div className="flex justify-between gap-3 text-danger text-xs">
+                    <span>Damage / breakage{damageNote ? ` · ${damageNote}` : ''}</span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      +{formatMoney(damageFee, c)}
                     </span>
                   </div>
                 )}
@@ -534,7 +572,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
 
             {paymentMode === 'Split' && (
               <div className="space-y-2.5">
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div>
                     <label htmlFor="co-split-cash" className="block text-xs text-ink-subtle mb-1">
                       Cash ({c})
@@ -548,7 +586,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
                       onChange={(e) => {
                         const val = Math.max(0, Number(e.target.value) || 0);
                         setCashSplit(val);
-                        setUpiSplit(Math.max(0, totals.grandTotal - val - udhaarSplit));
+                        setUpiSplit(Math.max(0, totals.grandTotal - val - udhaarSplit - prepaidSplit));
                       }}
                       className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-2.5 py-2.5 text-sm font-mono tabular-nums text-ink"
                     />
@@ -587,14 +625,33 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
                       className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-2.5 py-2.5 text-sm font-mono tabular-nums text-ink"
                     />
                   </div>
+                  <div>
+                    <label htmlFor="co-split-prepaid" className="block text-xs text-ink-subtle mb-1 truncate">
+                      Wallet {maxPrepaidWalletValue > 0 ? `(≤${maxPrepaidWalletValue})` : `(${c})`}
+                    </label>
+                    <input
+                      id="co-split-prepaid"
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      max={maxPrepaidWalletValue}
+                      disabled={maxPrepaidWalletValue <= 0}
+                      value={prepaidSplit}
+                      onChange={(e) => {
+                        const val = Math.max(0, Math.min(maxPrepaidWalletValue, Number(e.target.value) || 0));
+                        setPrepaidSplit(val);
+                      }}
+                      className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-2.5 py-2.5 text-sm font-mono tabular-nums text-ink disabled:opacity-45"
+                    />
+                  </div>
                 </div>
                 <div className="flex items-center justify-between text-[11px] font-mono tabular-nums px-1">
                   <span className="text-ink-subtle">
-                    Entered {formatMoney(cashSplit + upiSplit + udhaarSplit, c)} / {formatMoney(totals.grandTotal, c)}
+                    Entered {formatMoney(cashSplit + upiSplit + udhaarSplit + prepaidSplit, c)} / {formatMoney(totals.grandTotal, c)}
                   </span>
-                  {cashSplit + upiSplit + udhaarSplit !== totals.grandTotal ? (
+                  {cashSplit + upiSplit + udhaarSplit + prepaidSplit !== totals.grandTotal ? (
                     <span className="text-danger font-medium">
-                      Diff {formatMoney(totals.grandTotal - (cashSplit + upiSplit + udhaarSplit), c)}
+                      Diff {formatMoney(totals.grandTotal - (cashSplit + upiSplit + udhaarSplit + prepaidSplit), c)}
                     </span>
                   ) : (
                     <span className="text-ok font-medium">Balanced</span>

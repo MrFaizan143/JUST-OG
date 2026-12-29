@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { Plus, Minus, ShoppingBag, Trash2, X } from 'lucide-react';
+import { Plus, Minus, ShoppingBag, Trash2, X, ImagePlus, Package } from 'lucide-react';
 import { formatMoney } from '../domain/brand';
+import { compressImageToDataUrl, isSafeImageUrl } from '../domain/imageUtils';
 import {
   getMarginPercent,
   getUnitMargin,
@@ -21,6 +22,7 @@ interface StockViewProps {
   currency: string;
   reservedBySku?: Record<string, number>;
   onAddSku: (item: Omit<StockItem, 'id' | 'soldQty'>) => void;
+  onUpdateSkuPhoto?: (skuId: string, photoUrl: string | null) => void;
   onRestock: (skuId: string, addQty: number) => void;
   onLogWastage: (skuId: string, qty: number, reason: string) => void;
   onWalkInSale: (params: {
@@ -37,6 +39,7 @@ export const StockView: React.FC<StockViewProps> = ({
   currency,
   reservedBySku = {},
   onAddSku,
+  onUpdateSkuPhoto,
   onRestock,
   onLogWastage,
   onWalkInSale,
@@ -49,10 +52,15 @@ export const StockView: React.FC<StockViewProps> = ({
   const [wastageTarget, setWastageTarget] = useState<StockItem | null>(null);
   const [wastageQty, setWastageQty] = useState(1);
   const [wastageReason, setWastageReason] = useState('Damaged / expired');
+  const [photoTarget, setPhotoTarget] = useState<StockItem | null>(null);
+  const [photoUrlDraft, setPhotoUrlDraft] = useState('');
+  const [photoError, setPhotoError] = useState('');
+  const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
 
   const [skuCode, setSkuCode] = useState('');
   const [skuName, setSkuName] = useState('');
   const [skuCat, setSkuCat] = useState<StockCategory>('Snacks');
+  const [skuPhoto, setSkuPhoto] = useState('');
   const [costPrice, setCostPrice] = useState(25);
   const [sellPrice, setSellPrice] = useState(60);
   const [qty, setQty] = useState(20);
@@ -106,10 +114,24 @@ export const StockView: React.FC<StockViewProps> = ({
       stockQty: Math.max(0, qty),
       lowStockThreshold: Math.max(0, threshold),
       unit: 'pcs',
+      photoUrl: isSafeImageUrl(skuPhoto) ? skuPhoto.trim() : null,
     });
     setShowAdd(false);
     setSkuCode('');
     setSkuName('');
+    setSkuPhoto('');
+  };
+
+  const handlePhotoUpload = async (file: File | undefined, target: 'new' | 'edit') => {
+    if (!file) return;
+    setPhotoError('');
+    const result = await compressImageToDataUrl(file);
+    if (!result.ok) {
+      setPhotoError(result.error);
+      return;
+    }
+    if (target === 'new') setSkuPhoto(result.dataUrl);
+    else setPhotoUrlDraft(result.dataUrl);
   };
 
   return (
@@ -182,10 +204,38 @@ export const StockView: React.FC<StockViewProps> = ({
                     return (
                       <tr key={item.id} className="hover:bg-ink/[0.02] transition-colors">
                         <td className="py-3 px-4">
-                          <div className="font-medium text-ink">{item.name}</div>
-                          <div className="text-[11px] text-ink-subtle font-mono">
-                            {item.sku} · {item.category}
-                            {reserved > 0 ? ` · ${reserved} held on floor` : ''}
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!onUpdateSkuPhoto) return;
+                                setPhotoTarget(item);
+                                setPhotoUrlDraft(item.photoUrl ?? '');
+                                setPhotoError('');
+                              }}
+                              title={onUpdateSkuPhoto ? 'Change product photo' : item.name}
+                              className="w-9 h-9 rounded-[10px] border border-hairline bg-surface-subtle overflow-hidden flex items-center justify-center shrink-0 cursor-pointer hover:border-hairline-strong"
+                            >
+                              {item.photoUrl && isSafeImageUrl(item.photoUrl) && !brokenPhotos[item.id] ? (
+                                <img
+                                  src={item.photoUrl}
+                                  alt={item.name}
+                                  className="w-full h-full object-cover"
+                                  onError={() =>
+                                    setBrokenPhotos((prev) => ({ ...prev, [item.id]: true }))
+                                  }
+                                />
+                              ) : (
+                                <Package className="w-4 h-4 text-ink-subtle" strokeWidth={1.6} />
+                              )}
+                            </button>
+                            <div className="min-w-0">
+                              <div className="font-medium text-ink truncate">{item.name}</div>
+                              <div className="text-[11px] text-ink-subtle font-mono truncate">
+                                {item.sku} · {item.category}
+                                {reserved > 0 ? ` · ${reserved} held on floor` : ''}
+                              </div>
+                            </div>
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-ink-muted">
@@ -495,6 +545,29 @@ export const StockView: React.FC<StockViewProps> = ({
                 />
               </label>
             </div>
+            <div className="space-y-1.5 text-xs text-ink-muted">
+              <span>Product Photo (optional)</span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={skuPhoto}
+                  onChange={(e) => setSkuPhoto(e.target.value)}
+                  placeholder="Paste https:// image URL"
+                  className="flex-1 min-w-0 rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2 text-xs text-ink"
+                />
+                <label className="inline-flex items-center gap-1 h-9 px-3 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink cursor-pointer shrink-0">
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  Upload
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="sr-only"
+                    onChange={(e) => void handlePhotoUpload(e.target.files?.[0], 'new')}
+                  />
+                </label>
+              </div>
+              {photoError && <p className="text-[11px] text-danger">{photoError}</p>}
+            </div>
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
@@ -568,6 +641,98 @@ export const StockView: React.FC<StockViewProps> = ({
                 className="flex-1 h-11 px-4 rounded-full bg-rose-600 text-white text-xs font-semibold cursor-pointer"
               >
                 Record Wastage
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit SKU Photo Modal */}
+      {photoTarget && onUpdateSkuPhoto && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/35 backdrop-blur-xs sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPhotoTarget(null)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = photoUrlDraft.trim();
+              if (clean && !isSafeImageUrl(clean)) {
+                setPhotoError('Use an https:// URL or upload an image file.');
+                return;
+              }
+              onUpdateSkuPhoto(photoTarget.id, clean || null);
+              setBrokenPhotos((prev) => ({ ...prev, [photoTarget.id]: false }));
+              setPhotoTarget(null);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-sheet w-full sm:max-w-sm rounded-t-[24px] sm:rounded-[24px] p-5 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-ink truncate">Photo · {photoTarget.name}</h3>
+              <button
+                type="button"
+                onClick={() => setPhotoTarget(null)}
+                aria-label="Close"
+                className="w-8 h-8 rounded-full bg-surface-subtle border border-hairline flex items-center justify-center text-ink-muted cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="glass-well rounded-[14px] h-32 flex items-center justify-center overflow-hidden">
+              {photoUrlDraft && isSafeImageUrl(photoUrlDraft) ? (
+                <img src={photoUrlDraft} alt={photoTarget.name} className="h-full w-full object-contain" />
+              ) : (
+                <Package className="w-10 h-10 text-ink-subtle" strokeWidth={1.5} />
+              )}
+            </div>
+            <input
+              type="url"
+              value={photoUrlDraft}
+              onChange={(e) => {
+                setPhotoUrlDraft(e.target.value);
+                setPhotoError('');
+              }}
+              placeholder="Paste https:// image URL"
+              className="w-full rounded-[12px] border border-hairline bg-surface-subtle px-3 py-2 text-xs text-ink"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink cursor-pointer">
+                <ImagePlus className="w-3.5 h-3.5" />
+                Upload File
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  onChange={(e) => void handlePhotoUpload(e.target.files?.[0], 'edit')}
+                />
+              </label>
+              {photoUrlDraft && (
+                <button
+                  type="button"
+                  onClick={() => setPhotoUrlDraft('')}
+                  className="h-9 px-3 text-xs text-danger cursor-pointer"
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+            {photoError && <p className="text-[11px] text-danger">{photoError}</p>}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPhotoTarget(null)}
+                className="h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs text-ink-muted cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 h-10 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+              >
+                Save Photo
               </button>
             </div>
           </form>

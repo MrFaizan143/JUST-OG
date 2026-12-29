@@ -4,6 +4,7 @@ import {
   buildReceiptPlainText,
   calculateInvoiceTotals,
   calculateTimeCharge,
+  estimatePresetBill,
   generateCustomerToken,
   validateAndBuildPayment,
 } from './billing';
@@ -12,17 +13,23 @@ import { evaluateCampaignProgress, resolveMembershipDiscount } from './offers';
 import { deductStockForCart, getMarginPercent, restoreStockForItems } from './inventory';
 import { createAuditEntry, hashOwnerPin, requiresOwnerApproval, verifyOwnerPin } from './ownerAuth';
 import { calculateZReport } from './finance';
-import { serializeBackupJson, validateBackupJson } from './db';
+import { migrateDatabase, serializeBackupJson, validateBackupJson } from './db';
 import { createSeedDatabase } from './seed';
 import {
   addSessionController,
+  applyCompMinutes,
   cancelStationSession,
+  freezeAllStationsForPowerCut,
+  freezeSessionController,
   getControllerSessionMinutes,
+  getElapsedMs,
   removeSessionController,
+  resumeAllStationsFromPowerCut,
   startStationSession,
   swapSessionController,
   togglePauseStation,
   transferStationSession,
+  updateDamageFee,
 } from './stations';
 import { computeAnalytics } from './analytics';
 import { formatMoney, formatMoneyExact, formatThermalHeader, todayIsoDate } from './brand';
@@ -576,4 +583,207 @@ test('restoreStockForItems restores stockQty and decrements soldQty on void', ()
   assert.equal(restored[0].stockQty, 11);
   assert.equal(restored[0].soldQty, 4);
 });
+
+test('rounding rules (min5, rs10) and estimatePresetBill calculate per-controller previews accurately', () => {
+  const min5 = calculateTimeCharge({
+    rawMinutes: 12,
+    hourlyRate: 60,
+    billingMode: 'exact',
+    roundingRule: 'min5',
+  });
+  assert.equal(min5.billableMinutes, 15);
+  assert.equal(min5.gamingCharge, 15);
+
+  const rs10 = calculateTimeCharge({
+    rawMinutes: 15,
+    hourlyRate: 50,
+    billingMode: 'exact',
+    roundingRule: 'rs10',
+  });
+  assert.equal(rs10.gamingCharge, 20);
+
+  const est = estimatePresetBill({
+    minutes: 30,
+    controllerCount: 2,
+    hourlyRatePerController: 90,
+    roundingRule: 'exact',
+  });
+  assert.equal(est.rateTotal, 180);
+  assert.equal(est.estimatedTotal, 90);
+});
+
+test('Power Cut freezes only running stations and Resume All keeps previously paused stations paused', () => {
+  const t0 = 1700000000000;
+  const s1 = startStationSession({
+    station: {
+      id: 'st-1', name: 'PS5 01', kind: 'PS5', hourlyRate: 90, status: 'Available',
+      activeSession: null, linkedAssetIds: [], capexCost: 48000, lifetimeMinutes: 0,
+      lifetimeRevenue: 0, zone: 'Console', sortOrder: 1,
+    },
+    mode: 'open',
+    presetMinutes: null,
+    hourlyRateSnapshot: 90,
+    now: t0,
+  });
+  const s2 = togglePauseStation(
+    startStationSession({
+      station: {
+        id: 'st-2', name: 'PS5 02', kind: 'PS5', hourlyRate: 90, status: 'Available',
+        activeSession: null, linkedAssetIds: [], capexCost: 48000, lifetimeMinutes: 0,
+        lifetimeRevenue: 0, zone: 'Console', sortOrder: 2,
+      },
+      mode: 'open',
+      presetMinutes: null,
+      hourlyRateSnapshot: 90,
+      now: t0,
+    }),
+    t0 + 5 * 60000
+  );
+
+  const frozen = freezeAllStationsForPowerCut([s1, s2], t0 + 10 * 60000);
+  assert.deepEqual(frozen.frozenIds, ['st-1']);
+  assert.equal(frozen.stations[0].status, 'Paused');
+  assert.equal(frozen.stations[1].status, 'Paused');
+
+  const resumed = resumeAllStationsFromPowerCut(frozen.stations, frozen.frozenIds, t0 + 25 * 60000);
+  assert.equal(resumed[0].status, 'Running');
+  assert.equal(resumed[1].status, 'Paused');
+  assert.equal(getElapsedMs(resumed[0].activeSession!, t0 + 30 * 60000), 15 * 60000);
+});
+
+test('freezeSessionController sends dead controller to Charging and comp/damage billing adjusts invoice totals', () => {
+  const t0 = 1700000000000;
+  const st = startStationSession({
+    station: {
+      id: 'st-1', name: 'PS5 01', kind: 'PS5', hourlyRate: 90, status: 'Available',
+      activeSession: null, linkedAssetIds: [], capexCost: 48000, lifetimeMinutes: 0,
+      lifetimeRevenue: 0, zone: 'Console', sortOrder: 1,
+    },
+    mode: 'open',
+    presetMinutes: null,
+    hourlyRateSnapshot: 90,
+    controllerAssetIds: ['c1'],
+    now: t0,
+  });
+  const frozen = freezeSessionController({
+    station: st,
+    assets: [
+      { id: 'c1', tag: 'DS5-01', serial: '1', name: 'Pad 1', category: 'Controller', stationId: 'st-1', capexCost: 5000, purchasedAt: '2026-01-01', warrantyUntil: '2027-01-01', amcUntil: '2027-01-01', status: 'In Session', batteryPercent: 40, dockSlot: null, chargingStartedAt: null, continuousMinutes: 120, totalUsageMinutes: 0, totalAttributedRevenue: 0, notes: '' },
+    ],
+    assetId: 'c1',
+    now: t0 + 18 * 60000,
+  });
+  assert.equal(frozen.ok, true);
+  assert.equal(frozen.assets[0].status, 'Charging');
+  assert.equal(frozen.assets[0].totalUsageMinutes, 18);
+  assert.equal(frozen.station.activeSession?.startedAt, t0);
+  assert.equal(frozen.station.activeSession?.controllerAssetIds.length, 0);
+  assert.ok(frozen.station.activeSession?.frozenControllers?.['c1']);
+
+  const withComp = applyCompMinutes(frozen.station, 10);
+  assert.equal(withComp.activeSession?.compMinutes, 10);
+  const withDmg = updateDamageFee(withComp, 250, 'Cracked button');
+  assert.equal(withDmg.activeSession?.damageFee, 250);
+  const totals = calculateInvoiceTotals({
+    gamingSubtotal: 100,
+    cart: [],
+    damageFee: withDmg.activeSession?.damageFee ?? 0,
+    discountPercent: 0,
+    gstEnabled: false,
+    gstPercent: 18,
+  });
+  assert.equal(totals.damageFee, 250);
+  assert.equal(totals.grandTotal, 350);
+});
+
+test('4-way split (Cash + UPI + Udhaar + Prepaid Wallet) enforces wallet cap and prints Prepaid line', async () => {
+  const overWallet = validateAndBuildPayment({
+    mode: 'Split',
+    grandTotal: 400,
+    cashInput: 100,
+    upiInput: 100,
+    udhaarInput: 0,
+    prepaidInput: 200,
+    utrRef: '',
+    availablePrepaidMinutes: 60, // @ 100/hr = max 100
+    hourlyRate: 100,
+    billableMinutes: 120,
+  });
+  assert.equal(overWallet.ok, false);
+
+  const valid4 = validateAndBuildPayment({
+    mode: 'Split',
+    grandTotal: 400,
+    cashInput: 100,
+    upiInput: 150,
+    udhaarInput: 50,
+    prepaidInput: 100,
+    utrRef: 'UTR4WAY',
+    availablePrepaidMinutes: 60,
+    hourlyRate: 100,
+    billableMinutes: 120,
+  });
+  assert.equal(valid4.ok, true);
+  assert.equal(valid4.payment.prepaidValue, 100);
+  assert.equal(valid4.payment.prepaidMinutesUsed, 60);
+
+  const seed = await createSeedDatabase({ blank: true });
+  const text = buildReceiptPlainText(
+    {
+      id: 'tx-4w',
+      receiptNo: 'JOG-9002',
+      createdAt: Date.now(),
+      type: 'session',
+      stationId: 'st-1',
+      stationName: 'PS5 01',
+      customerId: 'c1',
+      customerName: 'Sam',
+      customerPhone: '9876543210',
+      customerToken: 'JOG-AB3210',
+      durationMinutes: 120,
+      billableMinutes: 120,
+      rewardMinutesApplied: 0,
+      hourlyRate: 100,
+      gamingSubtotal: 400,
+      stockSubtotal: 0,
+      cogsTotal: 0,
+      discountPercent: 0,
+      discountAmount: 0,
+      discountReason: '',
+      gstAmount: 0,
+      grandTotal: 400,
+      payment: valid4.payment,
+      items: [{ label: 'PS5 01', qty: 1, unitPrice: 400, unitCost: 0, total: 400, type: 'gaming' }],
+      status: 'Completed',
+      voidReason: '',
+      voidedAt: null,
+      handledBy: 'Owner',
+    },
+    seed.branding
+  );
+  assert.match(text, /Prepaid .*100/);
+  assert.match(text, /UTR4WAY/);
+});
+
+test('migrateDatabase preserves counterLocked and sanitizes security/incident fields', async () => {
+  const seed = await createSeedDatabase({ blank: true });
+  const migrated = await migrateDatabase({
+    ...seed,
+    branding: {
+      ...seed.branding,
+      counterLocked: true,
+      autoLockSeconds: 60,
+      voidGraceMinutes: -5,
+      powerCutActive: true,
+      powerCutStationIds: ['st-1'],
+    },
+  });
+  assert.equal(migrated.branding.counterLocked, true);
+  assert.equal(migrated.branding.autoLockSeconds, 60);
+  assert.equal(migrated.branding.voidGraceMinutes, 0);
+  assert.equal(migrated.branding.powerCutActive, true);
+  assert.deepEqual(migrated.branding.powerCutStationIds, ['st-1']);
+});
+
+
 

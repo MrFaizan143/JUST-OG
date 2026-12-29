@@ -43,7 +43,26 @@ export async function migrateDatabase(raw: unknown): Promise<LoungeDatabase> {
     ...seed,
     ...incoming,
     schemaVersion: DB_SCHEMA_VERSION,
-    branding: { ...seed.branding, ...(incoming.branding ?? {}) },
+    branding: {
+      ...seed.branding,
+      ...(incoming.branding ?? {}),
+      voidGraceMinutes:
+        typeof incoming.branding?.voidGraceMinutes === 'number' && Number.isFinite(incoming.branding.voidGraceMinutes)
+          ? Math.max(0, Math.min(30, Math.round(incoming.branding.voidGraceMinutes)))
+          : seed.branding.voidGraceMinutes,
+      autoLockSeconds:
+        incoming.branding?.autoLockSeconds === 30 ||
+        incoming.branding?.autoLockSeconds === 60 ||
+        incoming.branding?.autoLockSeconds === 120 ||
+        incoming.branding?.autoLockSeconds === 0
+          ? incoming.branding.autoLockSeconds
+          : 0,
+      counterLocked: Boolean(incoming.branding?.counterLocked),
+      powerCutActive: Boolean(incoming.branding?.powerCutActive),
+      powerCutStationIds: Array.isArray(incoming.branding?.powerCutStationIds)
+        ? incoming.branding.powerCutStationIds
+        : [],
+    },
     setupPlanner: { ...seed.setupPlanner, ...(incoming.setupPlanner ?? {}) },
     stations: Array.isArray(incoming.stations) ? incoming.stations : seed.stations,
     assets: Array.isArray(incoming.assets) ? incoming.assets : seed.assets,
