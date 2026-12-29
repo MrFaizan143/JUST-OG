@@ -1,0 +1,6 @@
+{
+  "name": "JUSTメOG",
+  "description": "Game Zone Incubator and local-first lounge management operating system with setup planning, station timers, asset tracking, tuck-shop COGS inventory, billing, offers, Z-Reports, and ROI analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
