@@ -8,7 +8,12 @@ import {
   generateCustomerToken,
   validateAndBuildPayment,
 } from './billing';
-import { calculateSetupPlan, DEFAULT_SETUP_PLANNER } from './setupPlanner';
+import {
+  BUDGET_PRESETS,
+  calculateSetupPlan,
+  DEFAULT_SETUP_PLANNER,
+  recommendBundleForBudget,
+} from './setupPlanner';
 import { evaluateCampaignProgress, resolveMembershipDiscount } from './offers';
 import { deductStockForCart, getMarginPercent, restoreStockForItems } from './inventory';
 import { createAuditEntry, hashOwnerPin, requiresOwnerApproval, verifyOwnerPin } from './ownerAuth';
@@ -21,18 +26,24 @@ import {
   cancelStationSession,
   freezeAllStationsForPowerCut,
   freezeSessionController,
+  getControllerPoolStats,
   getControllerSessionMinutes,
   getElapsedMs,
+  getSessionGroupTotals,
+  moveControllersToStation,
   removeSessionController,
   resumeAllStationsFromPowerCut,
+  settleSelectedControllers,
   startStationSession,
   swapSessionController,
   togglePauseStation,
   transferStationSession,
+  turnOffControllers,
   updateDamageFee,
 } from './stations';
 import { computeAnalytics } from './analytics';
 import { formatMoney, formatMoneyExact, formatThermalHeader, todayIsoDate } from './brand';
+import type { Asset } from './types';
 
 test('exact-minute pro-rata math: 15m @ ₹50/hr = ₹13 with minCharge = 0', () => {
   const r = calculateTimeCharge({
@@ -288,13 +299,22 @@ test('backup export and schema-version validation', async () => {
   assert.equal(rejected.ok, false);
 });
 
-test('setup planner calculates CapEx, monthly burn, and payback months', () => {
-  const res = calculateSetupPlan(DEFAULT_SETUP_PLANNER);
-  assert.ok(res.necessaryCapex > 0);
-  assert.ok(res.totalCapex >= res.necessaryCapex);
-  assert.equal(res.monthlyBurn, 38000 + 16000 + 2800 + 28000);
-  assert.equal(res.recommendedCashBuffer, res.monthlyBurn * 3);
-  assert.ok(res.paybackMonths !== null && res.paybackMonths > 0);
+test('setup planner starts at 0 cart and calculates CapEx, monthly burn, and payback months when bundled', () => {
+  const zeroRes = calculateSetupPlan(DEFAULT_SETUP_PLANNER);
+  assert.equal(zeroRes.totalCapex, 0);
+  assert.equal(zeroRes.monthlyBurn, 25000 + 10000 + 2000 + 15000);
+  assert.equal(zeroRes.recommendedCashBuffer, zeroRes.monthlyBurn * 2);
+
+  const rec = recommendBundleForBudget(300000, 'medium');
+  assert.ok(rec.totalCost > 0);
+  assert.ok(rec.totalCost <= 300000);
+  const res = calculateSetupPlan({
+    ...DEFAULT_SETUP_PLANNER,
+    customQtyOverrides: rec.qtyByItemId,
+  });
+  assert.ok(res.totalCapex > 0);
+  assert.ok(res.projectedMonthlyGamingRevenue > 0);
+  assert.ok(res.paybackMonths === null || res.paybackMonths > 0);
 });
 
 test('thermal header safely replaces katakana glyph and avoids duplication', () => {
@@ -784,6 +804,160 @@ test('migrateDatabase preserves counterLocked and sanitizes security/incident fi
   assert.equal(migrated.branding.powerCutActive, true);
   assert.deepEqual(migrated.branding.powerCutStationIds, ['st-1']);
 });
+
+test('fresh blank seed initializes every operational module to 0', async () => {
+  const blank = await createSeedDatabase({ blank: true });
+  assert.equal(blank.stations.length, 0);
+  assert.equal(blank.assets.length, 0);
+  assert.equal(blank.stock.length, 0);
+  assert.equal(blank.campaigns.length, 0);
+  assert.equal(blank.memberships.length, 0);
+  assert.equal(blank.customers.length, 0);
+  assert.equal(blank.transactions.length, 0);
+  assert.equal(blank.expenses.length, 0);
+  assert.equal(blank.auditLog.length, 0);
+  assert.equal(blank.zReports.length, 0);
+  assert.equal(blank.dailyOpeningFloat, 0);
+  assert.equal(blank.branding.perControllerHourlyRate, 50);
+  assert.equal(calculateSetupPlan(blank.setupPlanner).totalCapex, 0);
+});
+
+test('recommendBundleForBudget strictly fits inside every preset budget', () => {
+  for (const budget of BUDGET_PRESETS) {
+    const rec = recommendBundleForBudget(budget, 'medium');
+    assert.ok(rec.totalCost > 0, `Expected non-empty kit for ₹${budget}`);
+    assert.ok(rec.totalCost <= budget, `Kit ₹${rec.totalCost} exceeded budget ₹${budget}`);
+    assert.ok(rec.remainingBudget >= 0);
+    assert.ok(rec.stationsCount >= 1);
+    assert.ok(rec.controllersCount >= 1);
+  }
+});
+
+test('shared controller pool: 4 controllers, turn off 1, split 2 to TV 2 without double billing, settle 1', () => {
+  const t0 = 1700000000000;
+  const makeCtrl = (n: number): Asset => ({
+    id: `c${n}`,
+    tag: `C${n}`,
+    serial: `SN-C${n}`,
+    name: `Controller ${n}`,
+    category: 'Controller',
+    stationId: null,
+    capexCost: 5990,
+    purchasedAt: '2026-01-01',
+    warrantyUntil: '2027-01-01',
+    amcUntil: '2027-01-01',
+    status: 'Ready',
+    batteryPercent: 100,
+    dockSlot: null,
+    chargingStartedAt: null,
+    continuousMinutes: 0,
+    totalUsageMinutes: 0,
+    totalAttributedRevenue: 0,
+    notes: '',
+  });
+  let assets: Asset[] = [1, 2, 3, 4, 5].map(makeCtrl);
+  const poolStatsInitial = getControllerPoolStats(assets);
+  assert.equal(poolStatsInitial.total, 5);
+  assert.equal(poolStatsInitial.available, 5);
+  assert.equal(poolStatsInitial.active, 0);
+
+  const tv1Base = {
+    id: 'tv-1', name: 'TV 1', kind: 'PS5' as const, hourlyRate: 50, status: 'Available' as const,
+    activeSession: null, linkedAssetIds: [], capexCost: 50000, lifetimeMinutes: 0,
+    lifetimeRevenue: 0, zone: 'Console Lounge', sortOrder: 1,
+  };
+  const tv2Base = {
+    id: 'tv-2', name: 'TV 2', kind: 'PS5' as const, hourlyRate: 50, status: 'Available' as const,
+    activeSession: null, linkedAssetIds: [], capexCost: 50000, lifetimeMinutes: 0,
+    lifetimeRevenue: 0, zone: 'Console Lounge', sortOrder: 2,
+  };
+
+  let tv1 = startStationSession({
+    station: tv1Base,
+    mode: 'open',
+    presetMinutes: null,
+    hourlyRateSnapshot: 50,
+    controllerAssetIds: ['c1', 'c2', 'c3', 'c4'],
+    controllerTagsById: { c1: 'C1', c2: 'C2', c3: 'C3', c4: 'C4' },
+    controllerPlayerNames: { c1: 'Aarav', c2: 'Vikram' },
+    useControllerPoolBilling: true,
+    now: t0,
+  });
+  assets = assets.map((a) =>
+    ['c1', 'c2', 'c3', 'c4'].includes(a.id) ? { ...a, status: 'In Session' as const, stationId: 'tv-1' } : a
+  );
+  const statsRunning = getControllerPoolStats(assets);
+  assert.equal(statsRunning.active, 4);
+  assert.equal(statsRunning.available, 1);
+
+  const live4 = getSessionGroupTotals({ session: tv1.activeSession!, assets, now: t0 + 30 * 60000 });
+  assert.equal(live4.isControllerPoolBilling, true);
+  assert.equal(live4.liveRatePerHour, 200); // 4 × ₹50/hr
+  assert.equal(live4.gamingSubtotal, 100); // 4 × 30m @ ₹50/hr = 4 × ₹25
+
+  // Turn OFF C1 at +30m -> freezes C1 at 30m / ₹25 while C2-C4 stay live
+  const offRes = turnOffControllers({
+    station: tv1,
+    assets,
+    assetIds: ['c1'],
+    sendTo: 'Charging',
+    now: t0 + 30 * 60000,
+  });
+  assert.equal(offRes.ok, true);
+  assert.equal(offRes.frozenTotal, 25);
+  tv1 = offRes.station;
+  assets = offRes.assets;
+  assert.equal(getControllerPoolStats(assets).charging, 1);
+
+  const liveAfterOff = getSessionGroupTotals({ session: tv1.activeSession!, assets, now: t0 + 60 * 60000 });
+  assert.equal(liveAfterOff.liveRatePerHour, 150); // 3 × ₹50/hr
+  assert.equal(liveAfterOff.gamingSubtotal, 25 + 150); // C1 frozen ₹25 + (C2,C3,C4 × 60m @ ₹50)
+
+  // Move / Split C3 and C4 from TV 1 -> TV 2 at +60m (no clock reset, no double billing)
+  const splitRes = moveControllersToStation({
+    fromStation: tv1,
+    toStation: tv2Base,
+    assets,
+    assetIds: ['c3', 'c4'],
+    defaultHourlyRate: 50,
+    now: t0 + 60 * 60000,
+  });
+  assert.equal(splitRes.ok, true);
+  tv1 = splitRes.fromStation;
+  let tv2 = splitRes.toStation;
+  assets = splitRes.assets;
+
+  assert.equal(tv1.activeSession?.controllerAssetIds.length, 1);
+  assert.deepEqual(tv1.activeSession?.controllerAssetIds, ['c2']);
+  assert.deepEqual(tv2.activeSession?.controllerAssetIds.sort(), ['c3', 'c4']);
+
+  const tv1Totals = getSessionGroupTotals({ session: tv1.activeSession!, assets, now: t0 + 60 * 60000 });
+  const tv2Totals = getSessionGroupTotals({ session: tv2.activeSession!, assets, now: t0 + 60 * 60000 });
+  assert.equal(tv1Totals.gamingSubtotal + tv2Totals.gamingSubtotal, 175); // exact conservation, zero double billing
+
+  // Settle C3 on TV 2 while C4 keeps running
+  const settleRes = settleSelectedControllers({
+    station: tv2,
+    assets,
+    assetIds: ['c3'],
+    sendTo: 'Ready',
+    now: t0 + 60 * 60000,
+  });
+  assert.equal(settleRes.ok, true);
+  assert.equal(settleRes.totalCharge, 50);
+  assert.equal(settleRes.totalMinutes, 60);
+  assert.ok(settleRes.station.activeSession);
+  assert.deepEqual(settleRes.station.activeSession?.controllerAssetIds, ['c4']);
+
+  const eventTypes = new Set((tv1.activeSession?.events ?? []).map((e) => e.type));
+  assert.ok(eventTypes.has('START'));
+  assert.ok(eventTypes.has('CTRL_OFF'));
+  assert.ok(eventTypes.has('CTRL_MOVE_OUT'));
+  const tv2EventTypes = new Set((settleRes.station.activeSession?.events ?? []).map((e) => e.type));
+  assert.ok(tv2EventTypes.has('CTRL_MOVE_IN'));
+  assert.ok(tv2EventTypes.has('CTRL_SETTLE'));
+});
+
 
 
 

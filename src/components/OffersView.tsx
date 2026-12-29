@@ -114,7 +114,19 @@ export const OffersView: React.FC<OffersViewProps> = ({
         <section className="space-y-3">
           <h2 className="text-sm font-semibold text-ink">Reward Campaigns</h2>
           <div className="glass-card rounded-[20px] divide-y divide-hairline overflow-hidden">
-            {campaigns.map((cmp) => {
+            {campaigns.length === 0 ? (
+              <div className="p-7 text-center space-y-2.5">
+                <p className="text-xs text-ink-muted">No active campaigns yet. Reward repeat squads with bonus minutes.</p>
+                <button
+                  type="button"
+                  onClick={() => setShowNewCmp(true)}
+                  className="press-tactile inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  New Campaign
+                </button>
+              </div>
+            ) : campaigns.map((cmp) => {
               const targetPct = Math.min(100, Math.max(12, cmp.redemptions * 12));
               return (
                 <div key={cmp.id} className="p-4 space-y-3">
@@ -148,7 +160,14 @@ export const OffersView: React.FC<OffersViewProps> = ({
         <section className="space-y-3">
           <h2 className="text-sm font-semibold text-ink">Membership Tiers &amp; Hour Packs</h2>
           <div className="glass-card rounded-[20px] divide-y divide-hairline overflow-hidden">
-            {memberships.map((tier, idx) => (
+            {memberships.length === 0 ? (
+              <div className="p-7 text-center space-y-1.5">
+                <p className="text-xs font-medium text-ink">No membership tiers configured</p>
+                <p className="text-[11px] text-ink-muted">
+                  Start serving players right away or load sample tiers from Settings.
+                </p>
+              </div>
+            ) : memberships.map((tier, idx) => (
               <div key={tier.id} className="p-4 space-y-3">
                 <div className="flex items-center justify-between gap-4">
                   <div className="space-y-0.5 min-w-0">
@@ -211,7 +230,27 @@ export const OffersView: React.FC<OffersViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {visibleCustomers.map((cust) => (
+                {visibleCustomers.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center space-y-2.5">
+                      <p className="text-xs text-ink-muted">
+                        {customers.length === 0
+                          ? 'No players yet. Tokens are created automatically on checkout or add your first regular.'
+                          : 'No players match your search.'}
+                      </p>
+                      {customers.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowNewCust(true)}
+                          className="press-tactile inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add First Player
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ) : visibleCustomers.map((cust) => (
                   <tr key={cust.id} className="hover:bg-ink/[0.02] transition-colors">
                     <td className="py-3 px-4">
                       <div className="font-medium text-ink">{cust.name}</div>

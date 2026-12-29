@@ -41,7 +41,6 @@ const CommandPalette = lazy(() => import('./components/CommandPalette').then((m)
 const OnboardingModal = lazy(() => import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal })));
 const PinGateModal = lazy(() => import('./components/PinGateModal').then((m) => ({ default: m.PinGateModal })));
 import {
-  calculateTimeCharge,
   generateCustomerToken,
   normalizePhone,
   resolveEffectiveHourlyRate,
@@ -64,12 +63,16 @@ import {
   freezeSessionController,
   getControllerSessionMinutes,
   getElapsedMs,
+  getSessionGroupTotals,
+  moveControllersToStation,
   removeSessionController,
   resumeAllStationsFromPowerCut,
+  settleSelectedControllers,
   startStationSession,
   swapSessionController,
   togglePauseStation,
   transferStationSession,
+  turnOffControllers,
   updateDamageFee,
 } from './domain/stations';
 import type {
@@ -135,6 +138,7 @@ export default function App() {
 
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [checkoutStationId, setCheckoutStationId] = useState<string | null>(null);
+  const [checkoutSelectedCtrlIds, setCheckoutSelectedCtrlIds] = useState<string[] | undefined>(undefined);
   const [receiptTx, setReceiptTx] = useState<TransactionRecord | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -142,6 +146,11 @@ export default function App() {
   const [quickSheetOpen, setQuickSheetOpen] = useState(false);
   const [quickStartTrigger, setQuickStartTrigger] = useState(0);
   const [pinRequest, setPinRequest] = useState<PinRequest | null>(null);
+  const [showAddFirstStation, setShowAddFirstStation] = useState(false);
+  const [newStationName, setNewStationName] = useState('TV 1');
+  const [newStationKind, setNewStationKind] = useState<Station['kind']>('PS5');
+  const [newStationRate, setNewStationRate] = useState(50);
+  const [newStationPoolCount, setNewStationPoolCount] = useState(4);
   const [toast, setToast] = useState<{ message: string; canUndo: boolean } | null>(null);
 
   const toastTimer = useRef<number | null>(null);
@@ -380,20 +389,16 @@ export default function App() {
     if (!db) return 0;
     return db.stations.reduce((sum, st) => {
       if (!st.activeSession) return sum;
-      const mins = getElapsedMs(st.activeSession, nowMs) / 60000;
-      const rawGaming = calculateTimeCharge({
-        rawMinutes: mins,
-        hourlyRate: st.activeSession.hourlyRateSnapshot,
+      const totals = getSessionGroupTotals({
+        session: st.activeSession,
+        assets: db.assets,
+        now: nowMs,
         billingMode: db.branding.billingMode,
         roundingRule: db.branding.roundingRule,
-        minCharge: db.branding.minCharge,
         graceMinutes: db.branding.graceMinutes,
-        rewardMinutesApplied: st.activeSession.compMinutes ?? 0,
-      }).gamingCharge;
-      const gaming = Math.max(0, rawGaming - (st.activeSession.partialSettledAmount ?? 0));
-      const snacks = st.activeSession.cart.reduce((s, i) => s + i.qty * i.unitSellPrice, 0);
-      const damage = st.activeSession.damageFee ?? 0;
-      return sum + gaming + snacks + damage;
+        minCharge: db.branding.minCharge,
+      });
+      return sum + totals.grandSubtotal;
     }, 0);
   }, [db, nowMs]);
 
@@ -407,6 +412,8 @@ export default function App() {
       customerPhone: string;
       playerCount: number;
       controllerAssetIds: string[];
+      controllerPlayerNames?: Record<string, string>;
+      useControllerPoolBilling?: boolean;
     }) => {
       const snap = dbRef.current;
       const preCheck = snap?.stations.find((s) => s.id === params.stationId);
@@ -421,7 +428,16 @@ export default function App() {
           const asset = prev.assets.find((a) => a.id === cid);
           return asset && asset.category === 'Controller' && (asset.status === 'Ready' || asset.status === 'Charging');
         });
-        const { effectiveRate } = resolveEffectiveHourlyRate(station.hourlyRate, prev.branding);
+        const controllerTagsById: Record<string, string> = {};
+        for (const cid of allowedControllerIds) {
+          const asset = prev.assets.find((a) => a.id === cid);
+          if (asset) controllerTagsById[cid] = asset.tag;
+        }
+        const poolMode = Boolean(params.useControllerPoolBilling && allowedControllerIds.length > 0);
+        const baseRate = poolMode
+          ? prev.branding.perControllerHourlyRate ?? station.hourlyRate
+          : station.hourlyRate;
+        const { effectiveRate } = resolveEffectiveHourlyRate(baseRate, prev.branding);
         const normPhone = normalizePhone(params.customerPhone);
         const matched = normPhone
           ? prev.customers.find((c) => normalizePhone(c.phone) === normPhone)
@@ -439,6 +455,9 @@ export default function App() {
           customerId: matched?.id ?? null,
           playerCount: params.playerCount,
           controllerAssetIds: allowedControllerIds,
+          controllerPlayerNames: params.controllerPlayerNames,
+          controllerTagsById,
+          useControllerPoolBilling: poolMode,
         });
 
         const nextAssets = prev.assets.map((a) =>
@@ -562,6 +581,109 @@ export default function App() {
         };
       });
       showToast(`${tag} turned OFF → Charging`);
+    },
+    [commit, isOwnerMode, showToast]
+  );
+
+  const handleTurnOffControllers = useCallback(
+    (stationId: string, assetIds: string[], sendTo: 'Charging' | 'Ready') => {
+      if (assetIds.length === 0) return;
+      const snap = dbRef.current;
+      const target = snap?.stations.find((s) => s.id === stationId);
+      const execute = () => {
+        let frozenTotal = 0;
+        let tags: string[] = [];
+        commit((prev) => {
+          const st = prev.stations.find((s) => s.id === stationId);
+          if (!st || !st.activeSession) return prev;
+          tags = assetIds.map((id) => prev.assets.find((a) => a.id === id)?.tag ?? id);
+          const res = turnOffControllers({
+            station: st,
+            assets: prev.assets,
+            assetIds,
+            sendTo,
+            billingMode: prev.branding.billingMode,
+            roundingRule: prev.branding.roundingRule,
+          });
+          if (!res.ok) return prev;
+          frozenTotal = res.frozenTotal;
+          const audit = createAuditEntry({
+            actor: isOwnerMode ? 'Owner' : 'Staff',
+            action: 'CONTROLLER_OFF',
+            target: `${st.name} · ${tags.join(', ')}`,
+            reason: `Turned OFF → ${sendTo}`,
+            detail: `Frozen exact bill ${formatMoney(res.frozenTotal, prev.branding.currency)}. Remaining controllers stay live.`,
+          });
+          return {
+            ...prev,
+            stations: prev.stations.map((s) => (s.id === stationId ? res.station : s)),
+            assets: res.assets,
+            auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+          };
+        });
+        showToast(
+          tags.length === 1
+            ? `${tags[0]} OFF (${formatMoney(frozenTotal, snap?.branding.currency ?? '₹')})`
+            : `${assetIds.length} controllers OFF (${formatMoney(frozenTotal, snap?.branding.currency ?? '₹')})`
+        );
+      };
+
+      if (snap?.branding.requirePinForTimerStop && !isOwnerMode) {
+        requireOwner(`Turn off ${assetIds.length} controller(s) on ${target?.name ?? 'TV'}`, execute, false);
+      } else {
+        execute();
+      }
+    },
+    [commit, isOwnerMode, requireOwner, showToast]
+  );
+
+  const handleMoveSplitControllers = useCallback(
+    (fromStationId: string, toStationId: string, assetIds: string[]) => {
+      if (assetIds.length === 0) return;
+      const snap = dbRef.current;
+      const fromSt = snap?.stations.find((s) => s.id === fromStationId);
+      const toSt = snap?.stations.find((s) => s.id === toStationId);
+      if (!fromSt?.activeSession || !toSt || toSt.status === 'Maintenance') {
+        showToast('Choose an available or active TV');
+        return;
+      }
+      let movedTags: string[] = [];
+      let sourceEmptied = false;
+      commit((prev) => {
+        const from = prev.stations.find((s) => s.id === fromStationId);
+        const to = prev.stations.find((s) => s.id === toStationId);
+        if (!from || !to) return prev;
+        const res = moveControllersToStation({
+          fromStation: from,
+          toStation: to,
+          assets: prev.assets,
+          assetIds,
+          defaultHourlyRate: prev.branding.perControllerHourlyRate ?? to.hourlyRate,
+        });
+        if (!res.ok) {
+          showToast(res.error ?? 'Could not move controllers');
+          return prev;
+        }
+        movedTags = res.movedTags;
+        sourceEmptied = !res.fromStation.activeSession;
+        const audit = createAuditEntry({
+          actor: isOwnerMode ? 'Owner' : 'Staff',
+          action: 'CONTROLLERS_MOVE',
+          target: `${from.name} → ${to.name}`,
+          reason: 'Move / Split controllers',
+          detail: `Moved ${res.movedTags.join(', ')} preserving exact timers & accrued bills.`,
+        });
+        return {
+          ...prev,
+          stations: prev.stations.map((s) =>
+            s.id === fromStationId ? res.fromStation : s.id === toStationId ? res.toStation : s
+          ),
+          assets: res.assets,
+          auditLog: audit.entry ? [audit.entry, ...prev.auditLog] : prev.auditLog,
+        };
+      });
+      if (sourceEmptied) setSelectedStationId(toStationId);
+      showToast(`Moved ${movedTags.join(', ')} → ${toSt.name}`);
     },
     [commit, isOwnerMode, showToast]
   );
@@ -1008,13 +1130,84 @@ export default function App() {
         const now = Date.now();
         const rand = Math.random().toString(36).slice(2, 5);
         const receiptNo = `JOG-${latest.receiptSequence}`;
+        const isPartialCtrl = Boolean(payload.selectedControllerIds && payload.selectedControllerIds.length > 0);
+        const ctrlLines = payload.controllerLineItems ?? [];
+        const txItems =
+          ctrlLines.length > 0
+            ? [
+                ...ctrlLines.map((cl) => ({
+                  label: `${cl.label} (${cl.minutes}m @ ${formatMoney(cl.hourlyRate, latest.branding.currency)}/hr)`,
+                  qty: 1,
+                  unitPrice: cl.charge,
+                  unitCost: 0,
+                  total: cl.charge,
+                  type: 'gaming' as const,
+                })),
+                ...(!isPartialCtrl && (payload.damageFee ?? 0) > 0
+                  ? [
+                      {
+                        label: `Damage Fee${payload.damageNote ? ` · ${payload.damageNote}` : ''}`,
+                        qty: 1,
+                        unitPrice: payload.damageFee ?? 0,
+                        unitCost: 0,
+                        total: payload.damageFee ?? 0,
+                        type: 'gaming' as const,
+                      },
+                    ]
+                  : []),
+                ...(!isPartialCtrl
+                  ? session.cart.map((item) => ({
+                      label: item.name,
+                      qty: item.qty,
+                      unitPrice: item.unitSellPrice,
+                      unitCost: item.unitCostPrice,
+                      total: item.qty * item.unitSellPrice,
+                      type: 'stock' as const,
+                      skuId: item.skuId,
+                    }))
+                  : []),
+              ]
+            : [
+                {
+                  label: `${station.name} (${payload.billableMinutes}m @ ${formatMoney(session.hourlyRateSnapshot, latest.branding.currency)}/hr)${(payload.compMinutesApplied ?? 0) > 0 ? ` · -${payload.compMinutesApplied}m comp` : ''}`,
+                  qty: 1,
+                  unitPrice: payload.gamingSubtotal,
+                  unitCost: 0,
+                  total: payload.gamingSubtotal,
+                  type: 'gaming' as const,
+                },
+                ...((payload.damageFee ?? 0) > 0
+                  ? [
+                      {
+                        label: `Damage Fee${payload.damageNote ? ` · ${payload.damageNote}` : ''}`,
+                        qty: 1,
+                        unitPrice: payload.damageFee ?? 0,
+                        unitCost: 0,
+                        total: payload.damageFee ?? 0,
+                        type: 'gaming' as const,
+                      },
+                    ]
+                  : []),
+                ...session.cart.map((item) => ({
+                  label: item.name,
+                  qty: item.qty,
+                  unitPrice: item.unitSellPrice,
+                  unitCost: item.unitCostPrice,
+                  total: item.qty * item.unitSellPrice,
+                  type: 'stock' as const,
+                  skuId: item.skuId,
+                })),
+              ];
+
         const tx: TransactionRecord = {
           id: `tx-${now}-${rand}`,
           receiptNo,
           createdAt: now,
           type: 'session',
           stationId: station.id,
-          stationName: station.name,
+          stationName: isPartialCtrl
+            ? `${station.name} (${ctrlLines.map((c) => c.tag).join(', ')})`
+            : station.name,
           customerId: matched?.id ?? (payload.customerPhone ? `cust-${now}-${rand}` : null),
           customerName: payload.customerName,
           customerPhone: payload.customerPhone,
@@ -1032,50 +1225,19 @@ export default function App() {
           gstAmount: payload.gstAmount,
           grandTotal: payload.grandTotal,
           payment: paymentCheck.payment,
-          items: [
-            {
-              label: `${station.name} (${payload.billableMinutes}m @ ${formatMoney(session.hourlyRateSnapshot, latest.branding.currency)}/hr)${(payload.compMinutesApplied ?? 0) > 0 ? ` · -${payload.compMinutesApplied}m comp` : ''}`,
-              qty: 1,
-              unitPrice: payload.gamingSubtotal,
-              unitCost: 0,
-              total: payload.gamingSubtotal,
-              type: 'gaming',
-            },
-            ...((payload.damageFee ?? 0) > 0
-              ? [
-                  {
-                    label: `Damage Fee${payload.damageNote ? ` · ${payload.damageNote}` : ''}`,
-                    qty: 1,
-                    unitPrice: payload.damageFee ?? 0,
-                    unitCost: 0,
-                    total: payload.damageFee ?? 0,
-                    type: 'gaming' as const,
-                  },
-                ]
-              : []),
-            ...session.cart.map((item) => ({
-              label: item.name,
-              qty: item.qty,
-              unitPrice: item.unitSellPrice,
-              unitCost: item.unitCostPrice,
-              total: item.qty * item.unitSellPrice,
-              type: 'stock' as const,
-              skuId: item.skuId,
-            })),
-          ],
+          items: txItems,
           status: 'Completed',
           voidReason: '',
           voidedAt: null,
           handledBy: isOwnerMode ? 'Owner' : 'Staff',
         };
 
-        let committed = false;
+        let stationFreed = false;
         commit((prev) => {
           const liveStation = prev.stations.find((s) => s.id === payload.stationId);
           if (!liveStation || !liveStation.activeSession || liveStation.activeSession.id !== session.id) {
             return prev;
           }
-          committed = true;
           const activeCampaign = prev.campaigns.find((c) => c.active) ?? null;
           let nextCustomers = [...prev.customers];
           let nextCampaigns = [...prev.campaigns];
@@ -1130,42 +1292,89 @@ export default function App() {
             else nextCustomers = [updatedCustomer, ...nextCustomers];
           }
 
-          const nextStock = deductStockForCart(prev.stock, liveStation.activeSession.cart);
-          const linkedIds = liveStation.linkedAssetIds;
-          const nextAssets = prev.assets.map((a) => {
-            if (liveStation.activeSession!.controllerAssetIds.includes(a.id)) {
-              const ctrlMinutes = getControllerSessionMinutes(liveStation.activeSession!, a.id, now);
-              return {
-                ...a,
-                status: 'Ready' as const,
-                stationId: null,
-                continuousMinutes: 0,
-                totalUsageMinutes: a.totalUsageMinutes + ctrlMinutes,
-                totalAttributedRevenue: a.totalAttributedRevenue + Math.round(payload.gamingSubtotal * 0.25),
-              };
-            }
-            if (linkedIds.includes(a.id)) {
-              return {
-                ...a,
-                status: 'Ready' as const,
-                totalUsageMinutes: a.totalUsageMinutes + payload.rawMinutes,
-                totalAttributedRevenue: a.totalAttributedRevenue + payload.gamingSubtotal,
-              };
-            }
-            return a;
-          });
+          let nextStock = prev.stock;
+          let nextAssets = prev.assets;
+          let nextStations = prev.stations;
 
-          const nextStations = prev.stations.map((s) =>
-            s.id === liveStation.id
-              ? {
-                  ...s,
-                  status: 'Available' as const,
-                  activeSession: null,
-                  lifetimeMinutes: s.lifetimeMinutes + payload.rawMinutes,
-                  lifetimeRevenue: s.lifetimeRevenue + payload.gamingSubtotal,
-                }
-              : s
-          );
+          if (isPartialCtrl && payload.selectedControllerIds) {
+            const settled = settleSelectedControllers({
+              station: liveStation,
+              assets: prev.assets,
+              assetIds: payload.selectedControllerIds,
+              sendTo: 'Ready',
+              billingMode: prev.branding.billingMode,
+              roundingRule: prev.branding.roundingRule,
+              now,
+            });
+            stationFreed = !settled.station.activeSession;
+            nextAssets = settled.assets;
+            nextStations = prev.stations.map((s) => (s.id === liveStation.id ? settled.station : s));
+          } else {
+            stationFreed = true;
+            nextStock = deductStockForCart(prev.stock, liveStation.activeSession.cart);
+            const linkedIds = liveStation.linkedAssetIds;
+            const ctrlMap = liveStation.activeSession.controllers;
+            const activeCtrlIds = liveStation.activeSession.controllerAssetIds;
+            const frozenIds = Object.keys(liveStation.activeSession.frozenControllers ?? {});
+            const perCtrlShare =
+              activeCtrlIds.length > 0 ? Math.round(payload.gamingSubtotal / activeCtrlIds.length) : 0;
+
+            nextAssets = prev.assets.map((a) => {
+              const entry = ctrlMap?.[a.id];
+              if (entry && entry.status !== 'settled') {
+                const ctrlMinutes =
+                  entry.status === 'frozen'
+                    ? Math.max(0, Math.round(entry.minutesPlayed))
+                    : getControllerSessionMinutes(liveStation.activeSession!, a.id, now);
+                const ctrlRev =
+                  entry.status === 'frozen'
+                    ? Math.max(0, Math.round(entry.accruedCharge))
+                    : Math.round((ctrlMinutes / 60) * entry.hourlyRateSnapshot);
+                // Keep already-frozen units in Charging if they were sent there earlier
+                const keepCharging = frozenIds.includes(a.id) && a.status === 'Charging';
+                return {
+                  ...a,
+                  status: keepCharging ? ('Charging' as const) : ('Ready' as const),
+                  stationId: null,
+                  continuousMinutes: 0,
+                  totalUsageMinutes: a.totalUsageMinutes + (entry.status === 'frozen' ? 0 : ctrlMinutes),
+                  totalAttributedRevenue: a.totalAttributedRevenue + ctrlRev,
+                };
+              }
+              if (activeCtrlIds.includes(a.id)) {
+                const ctrlMinutes = getControllerSessionMinutes(liveStation.activeSession!, a.id, now);
+                return {
+                  ...a,
+                  status: 'Ready' as const,
+                  stationId: null,
+                  continuousMinutes: 0,
+                  totalUsageMinutes: a.totalUsageMinutes + ctrlMinutes,
+                  totalAttributedRevenue: a.totalAttributedRevenue + perCtrlShare,
+                };
+              }
+              if (linkedIds.includes(a.id)) {
+                return {
+                  ...a,
+                  status: 'Ready' as const,
+                  totalUsageMinutes: a.totalUsageMinutes + payload.rawMinutes,
+                  totalAttributedRevenue: a.totalAttributedRevenue + payload.gamingSubtotal,
+                };
+              }
+              return a;
+            });
+
+            nextStations = prev.stations.map((s) =>
+              s.id === liveStation.id
+                ? {
+                    ...s,
+                    status: 'Available' as const,
+                    activeSession: null,
+                    lifetimeMinutes: s.lifetimeMinutes + payload.rawMinutes,
+                    lifetimeRevenue: s.lifetimeRevenue + payload.gamingSubtotal,
+                  }
+                : s
+            );
+          }
 
           let nextAudit = prev.auditLog;
           if (payload.overrideAuditReason) {
@@ -1193,7 +1402,8 @@ export default function App() {
         });
 
         setCheckoutStationId(null);
-        setSelectedStationId(null);
+        setCheckoutSelectedCtrlIds(undefined);
+        if (stationFreed) setSelectedStationId(null);
         setReceiptTx(tx);
         return tx;
       } finally {
@@ -1498,16 +1708,18 @@ export default function App() {
     (planner: SetupPlannerState) => {
       const execute = (reason: string) => {
         const { stations, assets } = buildLiveLoungeFromSetup(planner, todayIsoDate());
+        const perCtrlRate = Math.max(10, Math.round(planner.controllerHourlyRate ?? 50));
         commit((prev) => {
           const audit = createAuditEntry({
             actor: 'Owner',
             action: 'SETUP_CONVERT',
             target: `${planner.selectedTier.toUpperCase()} tier`,
             reason,
-            detail: `Created ${stations.length} stations and ${assets.length} hardware assets.`,
+            detail: `Created ${stations.length} stations and ${assets.length} hardware assets @ ₹${perCtrlRate}/pad/hr.`,
           });
           return {
             ...prev,
+            branding: { ...prev.branding, perControllerHourlyRate: perCtrlRate },
             setupPlanner: planner,
             stations,
             assets,
@@ -1522,6 +1734,93 @@ export default function App() {
       else execute('Converted virtual store plan to live floor');
     },
     [commit, isOwnerMode, requireOwner, showToast]
+  );
+
+  // --- Quick Add First Station (and optional shared controllers pool) ---
+  const handleAddQuickStation = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const name = newStationName.trim() || `TV ${(dbRef.current?.stations.length ?? 0) + 1}`;
+      const rate = Math.max(10, Math.round(Number(newStationRate) || 50));
+      const poolCount = Math.max(0, Math.min(24, Math.round(Number(newStationPoolCount) || 0)));
+      const now = Date.now();
+      const today = todayIsoDate();
+
+      commit((prev) => {
+        const sid = `st-q-${now}`;
+        const aid = `as-q-${now}`;
+        const existingCtrlCount = prev.assets.filter((a) => a.category === 'Controller').length;
+        const newStation: Station = {
+          id: sid,
+          name,
+          kind: newStationKind,
+          hourlyRate: rate,
+          status: 'Available',
+          activeSession: null,
+          linkedAssetIds: [aid],
+          capexCost: newStationKind === 'Gaming PC' ? 88000 : newStationKind === 'Pool Table' ? 85000 : 50000,
+          lifetimeMinutes: 0,
+          lifetimeRevenue: 0,
+          zone: newStationKind === 'Gaming PC' ? 'Esports Bay' : newStationKind === 'Pool Table' ? 'Social Deck' : 'Console Lounge',
+          sortOrder: prev.stations.length + 1,
+        };
+        const mainAsset: Asset = {
+          id: aid,
+          tag: name.replace(/\s+/g, '-').toUpperCase(),
+          serial: `SN-${now.toString().slice(-5)}`,
+          name: `${newStationKind} — ${name}`,
+          category: newStationKind === 'Gaming PC' ? 'PC Rig' : newStationKind === 'Pool Table' ? 'Table' : newStationKind === 'VR Pod' ? 'VR Headset' : 'Console',
+          stationId: sid,
+          capexCost: newStation.capexCost,
+          purchasedAt: today,
+          warrantyUntil: today,
+          amcUntil: today,
+          status: 'Ready',
+          batteryPercent: 100,
+          dockSlot: null,
+          chargingStartedAt: null,
+          continuousMinutes: 0,
+          totalUsageMinutes: 0,
+          totalAttributedRevenue: 0,
+          notes: '',
+        };
+        const poolAssets: Asset[] = [];
+        for (let i = 1; i <= poolCount; i++) {
+          const num = existingCtrlCount + i;
+          poolAssets.push({
+            id: `ctrl-q-${now}-${i}`,
+            tag: `C${num}`,
+            serial: `PAD-${num}`,
+            name: `Controller ${num}`,
+            category: 'Controller',
+            stationId: null,
+            capexCost: 5990,
+            purchasedAt: today,
+            warrantyUntil: today,
+            amcUntil: today,
+            status: 'Ready',
+            batteryPercent: 100,
+            dockSlot: null,
+            chargingStartedAt: null,
+            continuousMinutes: 0,
+            totalUsageMinutes: 0,
+            totalAttributedRevenue: 0,
+            notes: '',
+          });
+        }
+        return {
+          ...prev,
+          stations: [...prev.stations, newStation],
+          assets: [...prev.assets, mainAsset, ...poolAssets],
+        };
+      });
+
+      setShowAddFirstStation(false);
+      setNewStationName(`TV ${(dbRef.current?.stations.length ?? 0) + 2}`);
+      setNewStationPoolCount(0);
+      showToast(poolCount > 0 ? `Added ${name} + ${poolCount} controllers` : `Added ${name}`);
+    },
+    [commit, newStationKind, newStationName, newStationPoolCount, newStationRate, showToast]
   );
 
   // --- Ledger / Void / Payment Edit / Expense Void / Z-Report ---
@@ -2001,7 +2300,19 @@ export default function App() {
                       onFreezeController={handleFreezeController}
                       onApplyCompMinutes={handleApplyCompMinutes}
                       onUpdateDamageFee={handleUpdateDamageFee}
-                      onOpenCheckout={(id) => setCheckoutStationId(id)}
+                      onTurnOffControllers={handleTurnOffControllers}
+                      onMoveSplitControllers={handleMoveSplitControllers}
+                      onAddFirstStation={() => {
+                        setNewStationName(`TV ${db.stations.length + 1}`);
+                        setNewStationRate(db.branding.perControllerHourlyRate ?? 50);
+                        setNewStationPoolCount(db.assets.some((a) => a.category === 'Controller') ? 0 : 4);
+                        setShowAddFirstStation(true);
+                      }}
+                      onOpenSetupBuilder={() => setActiveTab('setup')}
+                      onOpenCheckout={(id, ctrlIds) => {
+                        setCheckoutStationId(id);
+                        setCheckoutSelectedCtrlIds(ctrlIds);
+                      }}
                       quickStartTrigger={quickStartTrigger}
                     />
                   )}
@@ -2024,6 +2335,7 @@ export default function App() {
                       onCreateAsset={handleCreateAsset}
                       onCreateTicket={handleCreateTicket}
                       onResolveTicket={handleResolveTicket}
+                      onOpenSetupBuilder={() => setActiveTab('setup')}
                     />
                   )}
                   {activeTab === 'stock' && (
@@ -2489,12 +2801,17 @@ export default function App() {
           {checkoutStation && (
             <CheckoutDrawer
               station={checkoutStation}
+              assets={db.assets}
+              selectedControllerIds={checkoutSelectedCtrlIds}
               branding={db.branding}
               customers={db.customers}
               memberships={db.memberships}
               activeCampaign={activeCampaign}
               isOwnerMode={isOwnerMode}
-              onClose={() => setCheckoutStationId(null)}
+              onClose={() => {
+                setCheckoutStationId(null);
+                setCheckoutSelectedCtrlIds(undefined);
+              }}
               onComplete={handleCompleteCheckout}
               onRequireOwner={requireOwner}
             />
@@ -2545,6 +2862,93 @@ export default function App() {
             />
           )}
         </Suspense>
+      )}
+
+      {/* Quick Add First Station Frosted Modal */}
+      {showAddFirstStation && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/35 backdrop-blur-xs sm:p-4"
+          onClick={() => setShowAddFirstStation(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add station"
+        >
+          <form
+            onSubmit={handleAddQuickStation}
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-sheet w-full sm:max-w-md rounded-t-[24px] sm:rounded-[24px] p-5 pb-[calc(20px+env(safe-area-inset-bottom))] sm:pb-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-ink">Add Station</h2>
+                <p className="text-xs text-ink-muted">Create a TV/station and optional shared controllers.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddFirstStation(false)}
+                aria-label="Close"
+                className="w-9 h-9 rounded-full bg-surface-subtle border border-hairline flex items-center justify-center text-ink-muted cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1 col-span-2 sm:col-span-1">
+                <span className="text-[11px] font-medium text-ink-muted">Station name</span>
+                <input
+                  value={newStationName}
+                  onChange={(e) => setNewStationName(e.target.value)}
+                  placeholder="TV 1"
+                  required
+                  className="w-full h-10 px-3 rounded-[12px] glass-well text-sm text-ink focus:outline-none"
+                />
+              </label>
+              <label className="space-y-1 col-span-2 sm:col-span-1">
+                <span className="text-[11px] font-medium text-ink-muted">Type</span>
+                <select
+                  value={newStationKind}
+                  onChange={(e) => setNewStationKind(e.target.value as Station['kind'])}
+                  className="w-full h-10 px-3 rounded-[12px] glass-well text-sm text-ink focus:outline-none"
+                >
+                  <option value="PS5">PS5 / Console TV</option>
+                  <option value="Gaming PC">Gaming PC</option>
+                  <option value="Xbox">Xbox</option>
+                  <option value="Pool Table">Pool Table</option>
+                  <option value="VR Pod">VR Pod</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] font-medium text-ink-muted">Rate ({db?.branding.currency ?? '₹'}/hr)</span>
+                <input
+                  type="number"
+                  min={10}
+                  inputMode="numeric"
+                  value={newStationRate}
+                  onChange={(e) => setNewStationRate(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-[12px] glass-well text-sm font-mono tabular-nums text-ink focus:outline-none"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] font-medium text-ink-muted">Add shared controllers</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={24}
+                  inputMode="numeric"
+                  value={newStationPoolCount}
+                  onChange={(e) => setNewStationPoolCount(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-[12px] glass-well text-sm font-mono tabular-nums text-ink focus:outline-none"
+                />
+              </label>
+            </div>
+            <button
+              type="submit"
+              className="press-tactile w-full h-11 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-sm font-semibold cursor-pointer"
+            >
+              Add to Floor
+            </button>
+          </form>
+        </div>
       )}
 
       {/* Counter Guard Full-Screen Frosted Lock Overlay */}

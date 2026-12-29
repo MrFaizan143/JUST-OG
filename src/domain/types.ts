@@ -73,6 +73,7 @@ export interface BrandingConfig {
   powerCutActive?: boolean;
   powerCutAt?: number | null;
   powerCutStationIds?: string[];
+  perControllerHourlyRate?: number;
 }
 
 export interface SessionCartItem {
@@ -92,6 +93,41 @@ export interface ControllerSwapRecord {
   reason: string;
 }
 
+export interface SessionEvent {
+  at: number;
+  type:
+    | 'START'
+    | 'PAUSE'
+    | 'RESUME'
+    | 'CTRL_ON'
+    | 'CTRL_OFF'
+    | 'CTRL_SWAP'
+    | 'CTRL_MOVE_OUT'
+    | 'CTRL_MOVE_IN'
+    | 'CTRL_SETTLE'
+    | 'EXTEND'
+    | 'COMP'
+    | 'SNACK'
+    | 'DAMAGE'
+    | 'NOTE';
+  detail: string;
+  controllerTag?: string;
+}
+
+export interface ControllerSessionEntry {
+  assetId: string;
+  tag: string;
+  playerName: string;
+  startedAt: number;
+  pausedAt: number | null;
+  totalPausedMs: number;
+  frozenAt: number | null;
+  hourlyRateSnapshot: number;
+  accruedCharge: number;
+  minutesPlayed: number;
+  status: 'active' | 'frozen' | 'settled';
+}
+
 export interface ActiveSession {
   id: string;
   stationId: string;
@@ -108,6 +144,10 @@ export interface ActiveSession {
   customerPhone: string;
   customerToken: string;
   controllerAssetIds: string[];
+  controllers?: Record<string, ControllerSessionEntry>;
+  settledControllerCharge?: number;
+  settledControllerMinutes?: number;
+  events?: SessionEvent[];
   swapHistory: ControllerSwapRecord[];
   controllerAssignedAt?: Record<string, number>;
   frozenControllers?: Record<string, number>; // assetId -> frozen timestamp (battery dead / OFF)
@@ -340,7 +380,9 @@ export interface AuditLogEntry {
     | 'COUNTER_UNLOCK'
     | 'BIOMETRIC_ENROLL'
     | 'BIOMETRIC_REMOVE'
-    | 'ROI_UNLOCK';
+    | 'ROI_UNLOCK'
+    | 'CONTROLLERS_MOVE'
+    | 'CONTROLLER_OFF';
   target: string;
   reason: string;
   detail: string;
@@ -382,12 +424,15 @@ export interface SetupChecklistItem {
   unitCost: Record<SetupTier, number>;
   buyAdvice: string;
   skipReason: string;
+  imageUrl?: string;
   stationKind?: StationKind;
   defaultHourlyRate?: number;
 }
 
 export interface SetupPlannerState {
   selectedTier: SetupTier;
+  targetBudget?: number;
+  controllerHourlyRate?: number;
   avgHourlyRate: number;
   avgDailyHoursPerStation: number;
   monthlyRent: number;

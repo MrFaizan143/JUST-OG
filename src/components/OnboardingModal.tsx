@@ -92,7 +92,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       draft.peakMultiplier !== branding.peakMultiplier ||
       draft.staffMaxDiscountPercent !== branding.staffMaxDiscountPercent ||
       (draft.autoLockSeconds ?? 0) !== (branding.autoLockSeconds ?? 0) ||
-      (draft.requirePinForTimerStop ?? true) !== (branding.requirePinForTimerStop ?? true);
+      (draft.requirePinForTimerStop ?? true) !== (branding.requirePinForTimerStop ?? true) ||
+      (draft.perControllerHourlyRate ?? 50) !== (branding.perControllerHourlyRate ?? 50);
 
     if (billingChanged && !isOwnerMode) {
       onRequireOwner('Update billing & security rules', (reason) => {
@@ -394,18 +395,32 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   />
                 </div>
               </div>
-              <div className="flex items-center gap-3 text-xs text-ink-muted">
-                <label htmlFor="cfg-grace" className="shrink-0">Slab grace window (min):</label>
-                <input
-                  id="cfg-grace"
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={20}
-                  value={draft.graceMinutes}
-                  onChange={(e) => setDraft({ ...draft, graceMinutes: Math.max(0, Math.min(20, Number(e.target.value) || 0)) })}
-                  className="w-20 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink"
-                />
+              <div className="flex flex-wrap items-center gap-4 text-xs text-ink-muted">
+                <label className="flex items-center gap-2 shrink-0">
+                  <span>Per-controller rate ({draft.currency}/hr):</span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={10}
+                    max={500}
+                    value={draft.perControllerHourlyRate ?? 50}
+                    onChange={(e) => setDraft({ ...draft, perControllerHourlyRate: Math.max(10, Number(e.target.value) || 50) })}
+                    className="w-20 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink"
+                  />
+                </label>
+                <label htmlFor="cfg-grace" className="flex items-center gap-2 shrink-0">
+                  <span>Slab grace (min):</span>
+                  <input
+                    id="cfg-grace"
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={20}
+                    value={draft.graceMinutes}
+                    onChange={(e) => setDraft({ ...draft, graceMinutes: Math.max(0, Math.min(20, Number(e.target.value) || 0)) })}
+                    className="w-20 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink"
+                  />
+                </label>
               </div>
 
               <div className="border-t border-hairline pt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -680,25 +695,48 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <div className="glass-well p-4 space-y-2.5">
                 <h3 className="text-sm font-semibold text-ink flex items-center gap-2">
                   <RotateCcw className="w-4 h-4" strokeWidth={1.6} />
-                  Reset Seeded Demo Data
+                  Load Sample Demo (Optional Preview)
                 </h3>
                 <p className="text-xs text-ink-muted">
-                  Restores sample stations, controllers, snack SKUs, customers, active campaigns, and 7-day sales history. Protected by Owner Fingerprint / PIN.
+                  Only use this if you want to preview JUST×OG with sample stations, controllers, snacks, players, and 7-day sales. Fresh installs always start at 0.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const run = () => {
-                      onResetDemo();
-                      onClose();
-                    };
-                    if (!isOwnerMode) onRequireOwner('Reset all data to Demo Mode', run);
-                    else run();
-                  }}
-                  className="press-tactile h-10 px-4 rounded-full badge-danger text-xs font-semibold cursor-pointer"
-                >
-                  Reset to Demo Mode
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const run = () => {
+                        onResetDemo();
+                        onClose();
+                      };
+                      if (!isOwnerMode) onRequireOwner('Load Sample Demo (replaces current data)', run);
+                      else run();
+                    }}
+                    className="press-tactile h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs font-semibold text-ink hover:border-hairline-strong cursor-pointer"
+                  >
+                    Load Sample Demo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const run = () => {
+                        onStartBlankLounge({
+                          loungeName: draft.loungeName || 'My Gaming Lounge',
+                          cityAddress: draft.cityAddress || '',
+                          currency: draft.currency,
+                          ps5Count: 0,
+                          pcCount: 0,
+                          poolCount: 0,
+                        });
+                        onClose();
+                      };
+                      if (!isOwnerMode) onRequireOwner('Reset / Start Fresh at 0 (clears all data)', run);
+                      else run();
+                    }}
+                    className="press-tactile h-10 px-4 rounded-full badge-danger text-xs font-semibold cursor-pointer"
+                  >
+                    Reset / Start Fresh
+                  </button>
+                </div>
               </div>
             </div>
           )}

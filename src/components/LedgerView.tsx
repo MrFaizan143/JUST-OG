@@ -553,7 +553,13 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {db.transactions.map((tx) => (
+                {db.transactions.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-xs text-ink-muted">
+                      No receipts yet. Complete a session or walk-in sale to record your first bill.
+                    </td>
+                  </tr>
+                ) : db.transactions.map((tx) => (
                   <tr
                     key={tx.id}
                     className={`hover:bg-ink/[0.02] ${tx.status === 'Voided' ? 'opacity-55' : ''}`}

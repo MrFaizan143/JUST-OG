@@ -22,7 +22,13 @@ import {
 } from 'lucide-react';
 import { calculateTimeCharge, estimatePresetBill, generateCustomerToken } from '../domain/billing';
 import { formatMoney, todayIsoDate } from '../domain/brand';
-import { formatTimerHMS, getElapsedMs, getRemainingMs } from '../domain/stations';
+import {
+  formatTimerHMS,
+  getControllerPoolStats,
+  getElapsedMs,
+  getRemainingMs,
+  getSessionGroupTotals,
+} from '../domain/stations';
 import type {
   Asset,
   BrandingConfig,
@@ -59,6 +65,8 @@ interface FloorViewProps {
     customerPhone: string;
     playerCount: number;
     controllerAssetIds: string[];
+    controllerPlayerNames?: Record<string, string>;
+    useControllerPoolBilling?: boolean;
   }) => void;
   onTogglePause: (stationId: string) => void;
   onExtend: (stationId: string, minutes: number) => void;
@@ -86,7 +94,11 @@ interface FloorViewProps {
   onFreezeController?: (stationId: string, assetId: string) => void;
   onApplyCompMinutes?: (stationId: string, minutes: number) => void;
   onUpdateDamageFee?: (stationId: string, amount: number, note: string) => void;
-  onOpenCheckout: (stationId: string) => void;
+  onOpenCheckout: (stationId: string, selectedControllerIds?: string[]) => void;
+  onAddFirstStation?: () => void;
+  onOpenSetupBuilder?: () => void;
+  onTurnOffControllers?: (stationId: string, assetIds: string[], sendTo: 'Charging' | 'Ready') => void;
+  onMoveSplitControllers?: (fromStationId: string, toStationId: string, assetIds: string[]) => void;
   reservedBySku?: Record<string, number>;
   quickStartTrigger?: number;
 }
@@ -118,6 +130,10 @@ export const FloorView: React.FC<FloorViewProps> = ({
   onApplyCompMinutes,
   onUpdateDamageFee,
   onOpenCheckout,
+  onAddFirstStation,
+  onOpenSetupBuilder,
+  onTurnOffControllers,
+  onMoveSplitControllers,
   reservedBySku = {},
   quickStartTrigger = 0,
 }) => {
@@ -130,6 +146,9 @@ export const FloorView: React.FC<FloorViewProps> = ({
   const [startPhone, setStartPhone] = useState('');
   const [startPlayers, setStartPlayers] = useState(1);
   const [startCtrlIds, setStartCtrlIds] = useState<string[]>([]);
+  const [startCtrlNames, setStartCtrlNames] = useState<Record<string, string>>({});
+  const [selectedMoveCtrlIds, setSelectedMoveCtrlIds] = useState<string[]>([]);
+  const [moveTargetStationId, setMoveTargetStationId] = useState('');
 
   // Secondary drawer state
   const [extendCustom, setExtendCustom] = useState(30);
@@ -189,26 +208,23 @@ export const FloorView: React.FC<FloorViewProps> = ({
     return paused?.id ?? null;
   }, [filteredStations]);
 
+  const poolStats = useMemo(() => getControllerPoolStats(assets), [assets]);
+
   const liveFloorTotal = useMemo(() => {
     return stations.reduce((sum, st) => {
       if (!st.activeSession) return sum;
-      const mins = getElapsedMs(st.activeSession, nowMs) / 60000;
-      const comp = st.activeSession.compMinutes ?? 0;
-      const gaming = calculateTimeCharge({
-        rawMinutes: mins,
-        hourlyRate: st.activeSession.hourlyRateSnapshot,
+      const totals = getSessionGroupTotals({
+        session: st.activeSession,
+        assets,
+        now: nowMs,
         billingMode: branding.billingMode,
         roundingRule: branding.roundingRule,
-        minCharge: branding.minCharge,
         graceMinutes: branding.graceMinutes,
-        rewardMinutesApplied: comp,
-      }).gamingCharge;
-      const netGaming = Math.max(0, gaming - (st.activeSession.partialSettledAmount ?? 0));
-      const snacks = st.activeSession.cart.reduce((s, i) => s + i.qty * i.unitSellPrice, 0);
-      const damage = st.activeSession.damageFee ?? 0;
-      return sum + netGaming + snacks + damage;
+        minCharge: branding.minCharge,
+      });
+      return sum + totals.grandSubtotal;
     }, 0);
-  }, [stations, nowMs, branding]);
+  }, [stations, assets, nowMs, branding]);
 
   // Real metrics derived from persisted transactions & assets
   const { todayRevenue, curveValues, avgSessionMins, sparkOcc, sparkDur } = useMemo(() => {
@@ -299,6 +315,7 @@ export const FloorView: React.FC<FloorViewProps> = ({
     setStartPhone('');
     setStartPlayers(1);
     setStartCtrlIds([]);
+    setStartCtrlNames({});
   };
 
   // Trigger Start Session sheet from floating + Quick-Action menu
@@ -329,14 +346,19 @@ export const FloorView: React.FC<FloorViewProps> = ({
     const safeCtrls = startCtrlIds.filter((id) =>
       readyControllers.some((a) => a.id === id)
     );
+    const isConsoleStation =
+      startTarget.kind === 'PS5' || startTarget.kind === 'PS4' || startTarget.kind === 'Xbox';
+    const useControllerPoolBilling = isConsoleStation && safeCtrls.length > 0;
     onStartSession({
       stationId: startTarget.id,
       mode: startMode,
       presetMinutes: startMode === 'preset' ? presetMins : null,
       customerName: startName.trim(),
       customerPhone: startPhone.trim(),
-      playerCount: startPlayers,
+      playerCount: useControllerPoolBilling ? safeCtrls.length : startPlayers,
       controllerAssetIds: safeCtrls,
+      controllerPlayerNames: useControllerPoolBilling ? startCtrlNames : undefined,
+      useControllerPoolBilling,
     });
     setStartTargetId(null);
   };
@@ -512,6 +534,26 @@ export const FloorView: React.FC<FloorViewProps> = ({
         </div>
       )}
 
+      {/* Global Shared Controller Pool Live Badge */}
+      {poolStats.total > 0 && (
+        <div className="glass-card rounded-[16px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-ink">
+            Controllers ({poolStats.total} Total)
+          </span>
+          <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums text-[11px]">
+            <span className="badge-running px-2.5 py-0.5 rounded-full font-medium">
+              {poolStats.active} Active
+            </span>
+            <span className="badge-available px-2.5 py-0.5 rounded-full font-medium">
+              {poolStats.available} Available
+            </span>
+            <span className="badge-paused px-2.5 py-0.5 rounded-full font-medium">
+              {poolStats.charging} Charging
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Concentric Filter Bar, Power Cut Toggle & Quick Start */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div
@@ -582,11 +624,41 @@ export const FloorView: React.FC<FloorViewProps> = ({
       </div>
 
       {/* Scan-First Station Cards: Matte Black Hero Active Card + Frosted Glass Cards */}
-      {filteredStations.length === 0 ? (
+      {stations.length === 0 ? (
+        <div className="glass-card rounded-[24px] p-10 sm:p-14 text-center space-y-4">
+          <div className="space-y-1.5">
+            <h2 className="text-lg font-semibold text-ink">Welcome to your fresh lounge</h2>
+            <p className="text-xs sm:text-sm text-ink-muted max-w-md mx-auto">
+              Start at 0 with zero fake data. Add your first TV/station manually or use the Budget Slider in Setup Store to build your floor.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {onAddFirstStation && (
+              <button
+                type="button"
+                onClick={onAddFirstStation}
+                className="press-tactile inline-flex items-center gap-1.5 h-11 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={2.2} />
+                Add First Station
+              </button>
+            )}
+            {onOpenSetupBuilder && (
+              <button
+                type="button"
+                onClick={onOpenSetupBuilder}
+                className="press-tactile h-11 px-5 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink hover:border-hairline-strong cursor-pointer"
+              >
+                Open Setup Builder
+              </button>
+            )}
+          </div>
+        </div>
+      ) : filteredStations.length === 0 ? (
         <div className="glass-card rounded-[20px] p-12 text-center space-y-2">
           <p className="text-sm font-medium text-ink">No stations match this view.</p>
           <p className="text-xs text-ink-muted">
-            Adjust your filter or convert a setup plan from Setup.
+            Adjust your filter or launch a setup plan from Setup Store.
           </p>
         </div>
       ) : (
@@ -599,25 +671,23 @@ export const FloorView: React.FC<FloorViewProps> = ({
             const isOvertime = remainingMs !== null && remainingMs < 0;
             const isFeatured = station.id === featuredActiveId && Boolean(session);
 
-            const gamingBill = session
-              ? calculateTimeCharge({
-                  rawMinutes: elapsedMs / 60000,
-                  hourlyRate: session.hourlyRateSnapshot,
+            const groupTotals = session
+              ? getSessionGroupTotals({
+                  session,
+                  assets,
+                  now: nowMs,
                   billingMode: branding.billingMode,
                   roundingRule: branding.roundingRule,
-                  minCharge: branding.minCharge,
                   graceMinutes: branding.graceMinutes,
-                  rewardMinutesApplied: session.compMinutes ?? 0,
-                }).gamingCharge
-              : 0;
-            const netGamingBill = session
-              ? Math.max(0, gamingBill - (session.partialSettledAmount ?? 0))
-              : 0;
-            const snackBill = session
-              ? session.cart.reduce((s, item) => s + item.qty * item.unitSellPrice, 0)
-              : 0;
-            const damageFee = session?.damageFee ?? 0;
-            const liveBill = netGamingBill + snackBill + damageFee;
+                  minCharge: branding.minCharge,
+                })
+              : null;
+            const liveBill = groupTotals?.grandSubtotal ?? 0;
+            const cardRateLabel = groupTotals
+              ? groupTotals.isControllerPoolBilling && groupTotals.activeCount > 0
+                ? `${groupTotals.activeCount}×${formatMoney(session!.hourlyRateSnapshot, c)} = ${formatMoney(groupTotals.liveRatePerHour, c)}/hr`
+                : `${formatMoney(station.hourlyRate, c)}/hr`
+              : `${formatMoney(station.hourlyRate, c)}/hr`;
 
             const badgeClass = isFeatured
               ? 'bg-white/14 text-emerald-300'
@@ -677,9 +747,27 @@ export const FloorView: React.FC<FloorViewProps> = ({
                     >
                       {station.kind} ·{' '}
                       <span className="font-mono tabular-nums">
-                        {formatMoney(station.hourlyRate, c)}/hr
+                        {cardRateLabel}
                       </span>
                     </p>
+                    {groupTotals && groupTotals.entries.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        {groupTotals.entries.map((entry) => (
+                          <span
+                            key={entry.assetId}
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono tabular-nums ${
+                              entry.status === 'frozen'
+                                ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                                : isFeatured
+                                  ? 'bg-white/14 text-white/90'
+                                  : 'bg-ink/[0.06] text-ink-muted'
+                            }`}
+                          >
+                            {entry.tag}{entry.status === 'frozen' ? ' OFF' : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </button>
                   <span
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 ${badgeClass}`}
@@ -1079,10 +1167,17 @@ export const FloorView: React.FC<FloorViewProps> = ({
                 startTarget.kind === 'PS4' ||
                 startTarget.kind === 'Xbox') &&
                 readyControllers.length > 0 && (
-                  <div className="space-y-2 pt-1">
-                    <span className="text-xs text-ink-muted font-medium">
-                      Assign Spare Controllers
-                    </span>
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-ink-muted font-medium">
+                        Assign Controllers (Pool Billing)
+                      </span>
+                      {startCtrlIds.length > 0 && (
+                        <span className="badge-running px-2 py-0.5 rounded-full text-[10px] font-mono tabular-nums font-semibold">
+                          {startCtrlIds.length} × {formatMoney(startTarget.hourlyRate, c)} = {formatMoney(startCtrlIds.length * startTarget.hourlyRate, c)}/hr
+                        </span>
+                      )}
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {readyControllers.map((ctrl) => {
                         const picked = startCtrlIds.includes(ctrl.id);
@@ -1090,11 +1185,17 @@ export const FloorView: React.FC<FloorViewProps> = ({
                           <button
                             key={ctrl.id}
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
                               setStartCtrlIds((prev) =>
                                 picked ? prev.filter((id) => id !== ctrl.id) : [...prev, ctrl.id]
-                              )
-                            }
+                              );
+                              setStartPlayers((p) => {
+                                const nextLen = picked
+                                  ? startCtrlIds.length - 1
+                                  : startCtrlIds.length + 1;
+                                return Math.max(1, nextLen || p);
+                              });
+                            }}
                             className={`px-3 py-1.5 rounded-full border text-xs font-mono cursor-pointer ${
                               picked
                                 ? 'bg-[#141518] dark:bg-white text-white dark:text-[#141518] border-transparent'
@@ -1106,6 +1207,30 @@ export const FloorView: React.FC<FloorViewProps> = ({
                         );
                       })}
                     </div>
+                    {startCtrlIds.length > 0 && (
+                      <div className="glass-well rounded-[12px] p-2.5 space-y-1.5">
+                        {startCtrlIds.map((cid) => {
+                          const ctrl = readyControllers.find((a) => a.id === cid);
+                          if (!ctrl) return null;
+                          return (
+                            <div key={cid} className="flex items-center gap-2 text-xs">
+                              <span className="font-mono font-semibold text-ink w-9 shrink-0">
+                                {ctrl.tag}
+                              </span>
+                              <input
+                                type="text"
+                                placeholder="Player name (optional)"
+                                value={startCtrlNames[cid] ?? ''}
+                                onChange={(e) =>
+                                  setStartCtrlNames((prev) => ({ ...prev, [cid]: e.target.value }))
+                                }
+                                className="flex-1 min-w-0 rounded-[8px] border border-hairline bg-surface-subtle px-2.5 py-1 text-xs text-ink"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
             </div>
@@ -1430,72 +1555,224 @@ export const FloorView: React.FC<FloorViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Assigned controller chips with Low-Battery OFF (freeze to Charging) & Return to Ready */}
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedStation.activeSession.controllerAssetIds.map((cid) => {
-                        const a = assets.find((x) => x.id === cid);
-                        if (!a) return null;
-                        return (
-                          <div
-                            key={cid}
-                            className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full border border-hairline bg-surface-subtle text-[11px] font-mono text-ink"
-                          >
-                            <span>{a.tag}</span>
-                            {onFreezeController && (
+                    {/* Assigned controller pool rows with live timer, ₹ bill, OFF freeze, Move/Split & Settle Selected */}
+                    {(() => {
+                      const drawerSession = selectedStation.activeSession!;
+                      const drawerTotals = getSessionGroupTotals({
+                        session: drawerSession,
+                        assets,
+                        now: nowMs,
+                        billingMode: branding.billingMode,
+                        roundingRule: branding.roundingRule,
+                        graceMinutes: branding.graceMinutes,
+                        minCharge: branding.minCharge,
+                      });
+                      const otherTvs = orderedStations.filter(
+                        (st) => st.id !== selectedStation.id && st.status !== 'Maintenance'
+                      );
+                      const validSelected = selectedMoveCtrlIds.filter((id) =>
+                        drawerTotals.entries.some((e) => e.assetId === id)
+                      );
+
+                      return (
+                        <div className="space-y-2.5">
+                          {drawerTotals.entries.length > 0 && (
+                            <div className="glass-well rounded-[14px] p-2.5 space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px] px-1">
+                                <span className="font-semibold text-ink-muted">
+                                  Active &amp; Frozen Pool ({drawerTotals.entries.length})
+                                </span>
+                                {drawerTotals.isControllerPoolBilling && (
+                                  <span className="font-mono tabular-nums text-ok font-semibold">
+                                    {formatMoney(drawerTotals.liveRatePerHour, c)}/hr live
+                                  </span>
+                                )}
+                              </div>
+                              {drawerTotals.entries.map((entry) => {
+                                const checked = validSelected.includes(entry.assetId);
+                                const isFrozen = entry.status === 'frozen';
+                                return (
+                                  <div
+                                    key={entry.assetId}
+                                    className={`flex items-center justify-between gap-2 rounded-[10px] px-2 py-1.5 border text-xs ${
+                                      checked
+                                        ? 'border-[#141518]/30 bg-white/80 dark:bg-white/10'
+                                        : 'border-transparent bg-surface-subtle/60'
+                                    }`}
+                                  >
+                                    <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setSelectedMoveCtrlIds((prev) =>
+                                            checked
+                                              ? prev.filter((id) => id !== entry.assetId)
+                                              : [...prev, entry.assetId]
+                                          )
+                                        }
+                                        className="rounded shrink-0"
+                                      />
+                                      <span className="font-mono font-semibold text-ink shrink-0">
+                                        {entry.tag}
+                                      </span>
+                                      <span className="text-[11px] text-ink-muted truncate">
+                                        {entry.playerName || (isFrozen ? 'Frozen OFF' : `${entry.liveMinutes}m`)}
+                                      </span>
+                                    </label>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`font-mono tabular-nums text-[11px] font-semibold ${
+                                          isFrozen ? 'text-amber-700 dark:text-amber-300' : 'text-ink'
+                                        }`}
+                                      >
+                                        {drawerTotals.isControllerPoolBilling
+                                          ? formatMoney(entry.liveCharge, c)
+                                          : `${entry.liveMinutes}m`}
+                                      </span>
+                                      {!isFrozen && (onTurnOffControllers || onFreezeController) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (onTurnOffControllers) {
+                                              onTurnOffControllers(selectedStation.id, [entry.assetId], 'Charging');
+                                            } else if (onFreezeController) {
+                                              onFreezeController(selectedStation.id, entry.assetId);
+                                            }
+                                          }}
+                                          title="Turn OFF controller & freeze its bill"
+                                          aria-label={`Freeze controller ${entry.tag} OFF`}
+                                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-semibold hover:bg-amber-500/25 cursor-pointer"
+                                        >
+                                          <BatteryWarning className="w-2.5 h-2.5" />
+                                          OFF
+                                        </button>
+                                      )}
+                                      {!isFrozen && !drawerTotals.isControllerPoolBilling && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onRemoveSessionController(selectedStation.id, entry.assetId)}
+                                          aria-label={`Return ${entry.tag} to Ready`}
+                                          title="Return controller to Ready pool"
+                                          className="w-5 h-5 rounded-full hover:bg-ink/[0.08] flex items-center justify-center cursor-pointer"
+                                        >
+                                          <X className="w-3 h-3 text-ink-subtle" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+
+                              {/* Move / Split & Per-Controller Checkout bar */}
+                              {validSelected.length > 0 && (
+                                <div className="pt-2 border-t border-hairline space-y-2">
+                                  {onMoveSplitControllers && otherTvs.length > 0 && (
+                                    <div className="flex items-center gap-1.5 text-xs">
+                                      <select
+                                        value={moveTargetStationId}
+                                        onChange={(e) => setMoveTargetStationId(e.target.value)}
+                                        aria-label="Move selected controllers to TV"
+                                        className="flex-1 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-ink"
+                                      >
+                                        <option value="">Move / Split {validSelected.length} to…</option>
+                                        {otherTvs.map((tv) => (
+                                          <option key={tv.id} value={tv.id}>
+                                            {tv.name} ({tv.activeSession ? 'Merge Active' : 'Open'})
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        disabled={!moveTargetStationId}
+                                        onClick={() => {
+                                          onMoveSplitControllers(
+                                            selectedStation.id,
+                                            moveTargetStationId,
+                                            validSelected
+                                          );
+                                          setSelectedMoveCtrlIds([]);
+                                          setMoveTargetStationId('');
+                                        }}
+                                        className="h-8 px-3 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[11px] font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                                      >
+                                        Move / Split
+                                      </button>
+                                    </div>
+                                  )}
+                                  {drawerTotals.isControllerPoolBilling && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onOpenCheckout(selectedStation.id, validSelected);
+                                        setSelectedMoveCtrlIds([]);
+                                      }}
+                                      className="w-full h-8 px-3 rounded-full border border-hairline bg-surface-subtle text-[11px] font-semibold text-ink hover:border-hairline-strong cursor-pointer"
+                                    >
+                                      Settle Selected ({validSelected.length})
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {readyControllers.length > 0 && (
+                            <div className="inline-flex items-center gap-1.5 w-full pt-1">
+                              <select
+                                value={addCtrlId}
+                                onChange={(e) => setAddCtrlId(e.target.value)}
+                                aria-label="Add spare controller"
+                                className="flex-1 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-xs text-ink"
+                              >
+                                <option value="">+ Add spare controller…</option>
+                                {readyControllers
+                                  .filter((a) => !selectedStation.activeSession?.controllerAssetIds.includes(a.id))
+                                  .map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      {a.tag} ({a.batteryPercent}%)
+                                    </option>
+                                  ))}
+                              </select>
                               <button
                                 type="button"
-                                onClick={() => onFreezeController(selectedStation.id, cid)}
-                                title="Low battery — freeze OFF & send to Charging"
-                                aria-label={`Freeze dead controller ${a.tag} to charging`}
-                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-semibold hover:bg-amber-500/25 cursor-pointer"
+                                disabled={!addCtrlId}
+                                onClick={() => {
+                                  onAddSessionController(selectedStation.id, addCtrlId);
+                                  setAddCtrlId('');
+                                }}
+                                className="h-8 px-3 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink disabled:opacity-40 cursor-pointer"
                               >
-                                <BatteryWarning className="w-2.5 h-2.5" />
-                                OFF
+                                Add
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => onRemoveSessionController(selectedStation.id, cid)}
-                              aria-label={`Return ${a.tag} to Ready`}
-                              title="Return controller to Ready pool"
-                              className="w-5 h-5 rounded-full hover:bg-ink/[0.08] flex items-center justify-center cursor-pointer"
-                            >
-                              <X className="w-3 h-3 text-ink-subtle" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                      {readyControllers.length > 0 && (
-                        <div className="inline-flex items-center gap-1.5 w-full pt-1">
-                          <select
-                            value={addCtrlId}
-                            onChange={(e) => setAddCtrlId(e.target.value)}
-                            aria-label="Add spare controller"
-                            className="flex-1 rounded-[10px] border border-hairline bg-surface-subtle px-2.5 py-1.5 text-xs text-ink"
-                          >
-                            <option value="">+ Add spare controller…</option>
-                            {readyControllers
-                              .filter((a) => !selectedStation.activeSession?.controllerAssetIds.includes(a.id))
-                              .map((a) => (
-                                <option key={a.id} value={a.id}>
-                                  {a.tag} ({a.batteryPercent}%)
-                                </option>
+                            </div>
+                          )}
+
+                          {/* Event-Sourced Session Timeline */}
+                          {drawerSession.events && drawerSession.events.length > 0 && (
+                            <div className="glass-well rounded-[12px] p-2.5 space-y-1 max-h-36 overflow-y-auto">
+                              <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-subtle px-1">
+                                Session Timeline
+                              </div>
+                              {[...drawerSession.events].reverse().map((ev, idx) => (
+                                <div
+                                  key={`${ev.at}-${idx}`}
+                                  className="flex items-start justify-between gap-2 text-[11px] px-1 py-0.5"
+                                >
+                                  <span className="text-ink-muted leading-snug">{ev.detail}</span>
+                                  <span className="font-mono text-[10px] text-ink-subtle shrink-0">
+                                    {new Date(ev.at).toLocaleTimeString('en-IN', {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                </div>
                               ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={!addCtrlId}
-                            onClick={() => {
-                              onAddSessionController(selectedStation.id, addCtrlId);
-                              setAddCtrlId('');
-                            }}
-                            className="h-8 px-3 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink disabled:opacity-40 cursor-pointer"
-                          >
-                            Add
-                          </button>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
 
                     {/* Early exit single-player settle */}
                     {selectedStation.activeSession.playerCount > 1 && (() => {

@@ -62,6 +62,12 @@ export async function migrateDatabase(raw: unknown): Promise<LoungeDatabase> {
       powerCutStationIds: Array.isArray(incoming.branding?.powerCutStationIds)
         ? incoming.branding.powerCutStationIds
         : [],
+      perControllerHourlyRate:
+        typeof incoming.branding?.perControllerHourlyRate === 'number' &&
+        Number.isFinite(incoming.branding.perControllerHourlyRate) &&
+        incoming.branding.perControllerHourlyRate >= 0
+          ? incoming.branding.perControllerHourlyRate
+          : 50,
     },
     setupPlanner: { ...seed.setupPlanner, ...(incoming.setupPlanner ?? {}) },
     stations: Array.isArray(incoming.stations) ? incoming.stations : seed.stations,
@@ -112,7 +118,7 @@ export async function loadDatabase(): Promise<LoungeDatabase> {
     }
   }
 
-  const seeded = await createSeedDatabase({ blank: false });
+  const seeded = await createSeedDatabase({ blank: true });
   await saveDatabase(seeded);
   return seeded;
 }

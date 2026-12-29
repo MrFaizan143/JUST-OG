@@ -182,6 +182,27 @@ export const StockView: React.FC<StockViewProps> = ({
             ))}
           </div>
 
+          {stock.length === 0 ? (
+            <div className="glass-card rounded-[24px] p-10 sm:p-12 text-center space-y-3">
+              <div className="w-12 h-12 rounded-full glass-well mx-auto flex items-center justify-center">
+                <Package className="w-5 h-5 text-ink-muted" strokeWidth={1.6} />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-ink">Your tuck-shop is empty</h2>
+                <p className="text-xs text-ink-muted max-w-xs mx-auto">
+                  Add cold drinks, snacks, or cables with cost &amp; sell prices to track live margins and floor tabs.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdd(true)}
+                className="press-tactile inline-flex items-center gap-1.5 h-11 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={2.2} />
+                Add Snack SKU
+              </button>
+            </div>
+          ) : (
           <div className="glass-card rounded-[20px] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-left min-w-[600px]">
@@ -297,6 +318,7 @@ export const StockView: React.FC<StockViewProps> = ({
               </table>
             </div>
           </div>
+          )}
         </div>
 
         {/* Walk-in Counter Checkout Panel */}

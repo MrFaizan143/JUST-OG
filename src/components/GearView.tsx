@@ -28,6 +28,7 @@ interface GearViewProps {
   onCreateAsset: (asset: Omit<Asset, 'id' | 'totalUsageMinutes' | 'totalAttributedRevenue' | 'continuousMinutes'>) => void;
   onCreateTicket: (params: { assetId: string; issue: string; estimatedCost: number }) => void;
   onResolveTicket: (ticketId: string, actualCost: number) => void;
+  onOpenSetupBuilder?: () => void;
 }
 
 export const GearView: React.FC<GearViewProps> = ({
@@ -40,6 +41,7 @@ export const GearView: React.FC<GearViewProps> = ({
   onCreateAsset,
   onCreateTicket,
   onResolveTicket,
+  onOpenSetupBuilder,
 }) => {
   const [filter, setFilter] = useState<'all' | 'Controller' | 'Charging' | 'Maintenance'>('all');
   const [showAddAsset, setShowAddAsset] = useState(false);
@@ -244,6 +246,35 @@ export const GearView: React.FC<GearViewProps> = ({
           </div>
         </div>
 
+        {assets.length === 0 ? (
+          <div className="glass-card rounded-[24px] p-10 sm:p-12 text-center space-y-3">
+            <div className="space-y-1">
+              <h3 className="text-base font-semibold text-ink">No hardware registered yet</h3>
+              <p className="text-xs text-ink-muted max-w-sm mx-auto">
+                Add your DualSense controllers, PS5s, or TVs here — or launch a complete kit from Setup Store.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddAsset(true)}
+                className="press-tactile inline-flex items-center gap-1.5 h-11 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={2.2} />
+                Add Controller or TV
+              </button>
+              {onOpenSetupBuilder && (
+                <button
+                  type="button"
+                  onClick={onOpenSetupBuilder}
+                  className="press-tactile h-11 px-4 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink cursor-pointer"
+                >
+                  Open Setup Builder
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="glass-card rounded-[20px] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left min-w-[740px]">
@@ -339,6 +370,7 @@ export const GearView: React.FC<GearViewProps> = ({
             </table>
           </div>
         </div>
+        )}
       </section>
 
       {/* Maintenance & Stick-Drift Tickets */}

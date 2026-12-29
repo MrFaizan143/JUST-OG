@@ -68,34 +68,38 @@ export async function createSeedDatabase(options?: { blank?: boolean }): Promise
     powerCutActive: false,
     powerCutAt: null,
     powerCutStationIds: [],
+    perControllerHourlyRate: 50,
   };
 
   if (options?.blank) {
     return {
       schemaVersion: DB_SCHEMA_VERSION,
       updatedAt: now,
-      branding,
+      branding: {
+        ...branding,
+        happyHourEnabled: false,
+        peakEnabled: false,
+        openingFloatDefault: 0,
+      },
       stations: [],
       assets: [],
       tickets: [],
       stock: [],
       wastage: [],
-      memberships: [
-        { id: 'tier-5', name: 'Regular', discountPercent: 5, minLifetimeHours: 10, packHours: 10, packPrice: 750, description: '5% off sessions and snacks' },
-        { id: 'tier-10', name: 'Squad', discountPercent: 10, minLifetimeHours: 25, packHours: 20, packPrice: 1400, description: '10% off plus priority weekend bookings' },
-        { id: 'tier-20', name: 'Founder OG', discountPercent: 20, minLifetimeHours: 60, packHours: 40, packPrice: 2500, description: '20% off everything and tournament perks' },
-      ],
-      campaigns: [
-        { id: 'cmp-6h', name: 'Six-Hour Bonus', description: 'Complete 6 hours of play, get 30 minutes free.', thresholdHours: 6, rewardMinutes: 30, active: true, redemptions: 0 },
-      ],
+      memberships: [],
+      campaigns: [],
       customers: [],
       settlements: [],
       transactions: [],
       expenses: [],
       auditLog: [],
       zReports: [],
-      setupPlanner: { ...DEFAULT_SETUP_PLANNER },
-      dailyOpeningFloat: 2000,
+      setupPlanner: {
+        ...DEFAULT_SETUP_PLANNER,
+        customQtyOverrides: { ...DEFAULT_SETUP_PLANNER.customQtyOverrides },
+        customPhotoOverrides: {},
+      },
+      dailyOpeningFloat: 0,
       receiptSequence: 1001,
     };
   }

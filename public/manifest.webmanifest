@@ -1,18 +1,38 @@
 {
-  "name": "JUSTメOG — Game Zone Incubator & Lounge OS",
+  "id": "/",
+  "name": "JUSTメOG — Gaming Lounge OS",
   "short_name": "JUST×OG",
-  "description": "Local-first operating system for gaming lounges: live timers, CapEx & ROI setup store, gear charging, tuck-shop COGS, offers, and Z-Reports.",
+  "description": "Manage per-controller billing, live timers, battery swaps, snacks, Udhaar, and ROI from your phone.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#F3F5F9",
   "theme_color": "#CFE6FA",
   "orientation": "portrait-primary",
   "icons": [
     {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

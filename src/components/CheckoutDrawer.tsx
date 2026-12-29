@@ -9,8 +9,9 @@ import {
 } from '../domain/billing';
 import { formatMoney } from '../domain/brand';
 import { evaluateCampaignProgress, resolveMembershipDiscount } from '../domain/offers';
-import { getElapsedMinutes } from '../domain/stations';
+import { getElapsedMinutes, getSessionGroupTotals } from '../domain/stations';
 import type {
+  Asset,
   BrandingConfig,
   CampaignOffer,
   Customer,
@@ -48,10 +49,14 @@ export interface CheckoutCompletionPayload {
   gstAmount: number;
   grandTotal: number;
   overrideAuditReason?: string;
+  selectedControllerIds?: string[];
+  controllerLineItems?: { label: string; minutes: number; charge: number; hourlyRate: number; tag: string }[];
 }
 
 interface CheckoutDrawerProps {
   station: Station | null;
+  assets?: Asset[];
+  selectedControllerIds?: string[];
   branding: BrandingConfig;
   customers: Customer[];
   memberships: MembershipTier[];
@@ -64,6 +69,8 @@ interface CheckoutDrawerProps {
 
 export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
   station,
+  assets = [],
+  selectedControllerIds,
   branding,
   customers,
   memberships,
@@ -74,6 +81,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
   onRequireOwner,
 }) => {
   const session = station?.activeSession ?? null;
+  const isPartialCtrlCheckout = Boolean(selectedControllerIds && selectedControllerIds.length > 0);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('Cash');
@@ -150,9 +158,51 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
   const damageFee = Math.max(0, Math.round(session?.damageFee ?? 0));
   const damageNote = session?.damageNote ?? '';
 
+  const poolTotals = useMemo(() => {
+    if (!session) return null;
+    const t = getSessionGroupTotals({
+      session,
+      assets,
+      now: Date.now(),
+      billingMode: branding.billingMode,
+      roundingRule: branding.roundingRule,
+      graceMinutes: branding.graceMinutes,
+      minCharge: branding.minCharge,
+      compMinutes: compApplied + rewardApplied,
+    });
+    if (!t.isControllerPoolBilling) return null;
+    return t;
+  }, [session, assets, branding, compApplied, rewardApplied, frozenMinutes]);
+
+  const poolEntriesForCheckout = useMemo(() => {
+    if (!poolTotals) return [];
+    if (isPartialCtrlCheckout) {
+      return poolTotals.entries.filter((e) => selectedControllerIds!.includes(e.assetId));
+    }
+    return poolTotals.entries;
+  }, [poolTotals, isPartialCtrlCheckout, selectedControllerIds]);
+
+  const poolGamingCharge = useMemo(() => {
+    if (!poolTotals) return 0;
+    if (isPartialCtrlCheckout) {
+      return poolEntriesForCheckout.reduce((sum, e) => sum + e.liveCharge, 0);
+    }
+    return poolTotals.gamingSubtotal;
+  }, [poolTotals, isPartialCtrlCheckout, poolEntriesForCheckout]);
+
   const timeCalc = useMemo(() => {
     if (!session) {
       return { rawMinutes: 0, billableMinutes: 0, gamingCharge: 0, appliedHourlyRate: 0, rateLabel: '' };
+    }
+    if (poolTotals) {
+      const totalMins = poolEntriesForCheckout.reduce((sum, e) => sum + e.liveMinutes, 0);
+      return {
+        rawMinutes: totalMins,
+        billableMinutes: totalMins,
+        gamingCharge: poolGamingCharge,
+        appliedHourlyRate: session.hourlyRateSnapshot,
+        rateLabel: 'Per-Controller Pool',
+      };
     }
     return calculateTimeCharge({
       rawMinutes,
@@ -163,7 +213,7 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
       graceMinutes: branding.graceMinutes,
       rewardMinutesApplied: compApplied + rewardApplied,
     });
-  }, [session, rawMinutes, branding, compApplied, rewardApplied]);
+  }, [session, poolTotals, poolEntriesForCheckout, poolGamingCharge, rawMinutes, branding, compApplied, rewardApplied]);
 
   const effectiveDiscount = Math.max(membershipInfo.discountPercent, customDiscount);
   const discountReason =
@@ -173,8 +223,10 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
         ? `${membershipInfo.tier.name} (${membershipInfo.discountPercent}%)`
         : '';
 
-  const partialSettled = Math.max(0, Math.round(session?.partialSettledAmount ?? 0));
+  const partialSettled = poolTotals ? 0 : Math.max(0, Math.round(session?.partialSettledAmount ?? 0));
   const netGamingSubtotal = Math.max(0, timeCalc.gamingCharge - partialSettled);
+  const cartForCheckout = isPartialCtrlCheckout ? [] : (session?.cart ?? []);
+  const damageForCheckout = isPartialCtrlCheckout ? 0 : damageFee;
 
   const totals = useMemo(() => {
     if (!session) {
@@ -182,13 +234,13 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
     }
     return calculateInvoiceTotals({
       gamingSubtotal: netGamingSubtotal,
-      cart: session.cart,
-      damageFee,
+      cart: cartForCheckout,
+      damageFee: damageForCheckout,
       discountPercent: effectiveDiscount,
       gstEnabled: branding.gstEnabled,
       gstPercent: branding.gstPercent,
     });
-  }, [session, netGamingSubtotal, damageFee, effectiveDiscount, branding]);
+  }, [session, netGamingSubtotal, cartForCheckout, damageForCheckout, effectiveDiscount, branding]);
 
   const maxPrepaidWalletValue =
     session && (matchedCustomer?.prepaidMinutes ?? 0) > 0 && session.hourlyRateSnapshot > 0
@@ -288,6 +340,16 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
           gstAmount: totals.gstAmount,
           grandTotal: totals.grandTotal,
           overrideAuditReason,
+          selectedControllerIds: isPartialCtrlCheckout ? selectedControllerIds : undefined,
+          controllerLineItems: poolTotals
+            ? poolEntriesForCheckout.map((e) => ({
+                label: `${e.tag}${e.playerName ? ` (${e.playerName})` : ''} (${e.liveMinutes}m @ ${formatMoney(e.hourlyRateSnapshot, c)}/hr)`,
+                minutes: e.liveMinutes,
+                charge: e.liveCharge,
+                hourlyRate: e.hourlyRateSnapshot,
+                tag: e.tag,
+              }))
+            : undefined,
         });
         completingRef.current = false;
         setCompleting(false);
@@ -424,17 +486,34 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
             <h3 className="text-xs font-semibold text-ink-muted">Bill Breakdown</h3>
             <div className="glass-well p-4 space-y-3">
               <div className="space-y-2 text-sm">
-                <div className="flex justify-between gap-3">
-                  <span className="text-ink">
-                    {station.name}{' '}
-                    <span className="text-xs text-ink-subtle font-mono tabular-nums">
-                      ({timeCalc.billableMinutes}m @ {formatMoney(session.hourlyRateSnapshot, c)}/hr)
+                {poolTotals && poolEntriesForCheckout.length > 0 ? (
+                  poolEntriesForCheckout.map((entry) => (
+                    <div key={entry.assetId} className="flex justify-between gap-3">
+                      <span className="text-ink">
+                        <span className="font-mono font-semibold">{entry.tag}</span>
+                        {entry.playerName ? ` · ${entry.playerName}` : ''}{' '}
+                        <span className="text-xs text-ink-subtle font-mono tabular-nums">
+                          ({entry.liveMinutes}m @ {formatMoney(entry.hourlyRateSnapshot, c)}/hr{entry.status === 'frozen' ? ' · frozen' : ''})
+                        </span>
+                      </span>
+                      <span className="font-mono tabular-nums font-medium text-ink shrink-0">
+                        {formatMoney(entry.liveCharge, c)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-ink">
+                      {station.name}{' '}
+                      <span className="text-xs text-ink-subtle font-mono tabular-nums">
+                        ({timeCalc.billableMinutes}m @ {formatMoney(session.hourlyRateSnapshot, c)}/hr)
+                      </span>
                     </span>
-                  </span>
-                  <span className="font-mono tabular-nums font-medium text-ink shrink-0">
-                    {formatMoney(timeCalc.gamingCharge, c)}
-                  </span>
-                </div>
+                    <span className="font-mono tabular-nums font-medium text-ink shrink-0">
+                      {formatMoney(timeCalc.gamingCharge, c)}
+                    </span>
+                  </div>
+                )}
                 {compApplied > 0 && (
                   <div className="flex justify-between gap-3 text-ok text-xs">
                     <span>Comp / free minutes</span>
@@ -449,15 +528,15 @@ export const CheckoutDrawer: React.FC<CheckoutDrawerProps> = ({
                     </span>
                   </div>
                 )}
-                {damageFee > 0 && (
+                {damageForCheckout > 0 && (
                   <div className="flex justify-between gap-3 text-danger text-xs">
                     <span>Damage / breakage{damageNote ? ` · ${damageNote}` : ''}</span>
                     <span className="font-mono tabular-nums shrink-0">
-                      +{formatMoney(damageFee, c)}
+                      +{formatMoney(damageForCheckout, c)}
                     </span>
                   </div>
                 )}
-                {session.cart.map((item) => (
+                {cartForCheckout.map((item) => (
                   <div key={item.skuId} className="flex justify-between gap-3 text-ink-muted">
                     <span>
                       {item.name} ×{item.qty}

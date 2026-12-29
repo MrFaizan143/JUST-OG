@@ -12,11 +12,17 @@ import {
   ChevronUp,
   ImagePlus,
   X,
+  RotateCcw,
 } from 'lucide-react';
 import { formatMoney } from '../domain/brand';
 import { compressImageToDataUrl, isSafeImageUrl } from '../domain/imageUtils';
-import { calculateSetupPlan, SETUP_TIER_META } from '../domain/setupPlanner';
-import type { RequirementBucket, SetupPlannerState, SetupTier } from '../domain/types';
+import {
+  BUDGET_PRESETS,
+  buildZeroCartOverrides,
+  calculateSetupPlan,
+  recommendBundleForBudget,
+} from '../domain/setupPlanner';
+import type { RequirementBucket, SetupPlannerState } from '../domain/types';
 import { HardwareGlyph, PastelProgressBar } from './MicroCharts';
 
 interface SetupViewProps {
@@ -26,18 +32,17 @@ interface SetupViewProps {
   onConvertToLive: (planner: SetupPlannerState) => void;
 }
 
-const PRESET_LABEL: Record<SetupTier, { short: string }> = {
-  low: { short: 'Starter' },
-  medium: { short: 'Pro Lounge' },
-  high: { short: 'Flagship' },
-};
-
 const FILTER_OPTIONS: { id: 'All' | RequirementBucket; label: string }[] = [
   { id: 'All', label: 'All' },
   { id: 'Necessary', label: 'Necessary' },
   { id: 'Suggested', label: 'Suggested' },
   { id: 'Ignorable', label: 'Skip Now' },
 ];
+
+function formatBudgetShort(amount: number, currency: string): string {
+  const lakhs = amount / 100000;
+  return `${currency}${Number.isInteger(lakhs) ? lakhs : lakhs.toFixed(1)}L`;
+}
 
 export const SetupView: React.FC<SetupViewProps> = ({
   planner,
@@ -53,7 +58,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [photoError, setPhotoError] = useState('');
   const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
 
+  const targetBudget = planner.targetBudget ?? 300000;
+  const controllerRate = planner.controllerHourlyRate ?? 50;
+
   const calc = useMemo(() => calculateSetupPlan(planner), [planner]);
+  const recommendation = useMemo(
+    () => recommendBundleForBudget(targetBudget, planner.selectedTier),
+    [targetBudget, planner.selectedTier]
+  );
 
   const visibleLines = useMemo(
     () =>
@@ -83,26 +95,37 @@ export const SetupView: React.FC<SetupViewProps> = ({
       includeIgnorable:
         bucket === 'Ignorable' && cleanQty > 0 ? true : planner.includeIgnorable,
       customQtyOverrides: {
+        ...buildZeroCartOverrides(),
         ...planner.customQtyOverrides,
         [itemId]: cleanQty,
       },
     });
   };
 
-  const applyPreset = (tier: SetupTier) => {
+  const handleApplyRecommendation = () => {
     onChangePlanner({
       ...planner,
-      selectedTier: tier,
-      customQtyOverrides: {},
-      includeSuggested: tier !== 'low',
+      selectedTier: targetBudget <= 250000 ? 'low' : targetBudget >= 700000 ? 'high' : 'medium',
+      customQtyOverrides: { ...recommendation.qtyByItemId },
+      includeSuggested: true,
       includeIgnorable: false,
-      monthlyRent: tier === 'low' ? 22000 : tier === 'medium' ? 38000 : 72000,
-      monthlyElectricity: tier === 'low' ? 9500 : tier === 'medium' ? 16000 : 28000,
-      monthlyStaff: tier === 'low' ? 16000 : tier === 'medium' ? 28000 : 52000,
+      monthlyRent: targetBudget <= 250000 ? 18000 : targetBudget >= 700000 ? 55000 : 28000,
+      monthlyElectricity: targetBudget <= 250000 ? 7500 : targetBudget >= 700000 ? 22000 : 12000,
+      monthlyStaff: targetBudget <= 250000 ? 12000 : targetBudget >= 700000 ? 40000 : 18000,
+    });
+  };
+
+  const handleClearCart = () => {
+    onChangePlanner({
+      ...planner,
+      customQtyOverrides: buildZeroCartOverrides(),
+      includeSuggested: false,
+      includeIgnorable: false,
     });
   };
 
   const handleLaunch = () => {
+    if (totalItemsInCart === 0) return;
     onConvertToLive(planner);
     setConverted(true);
     setTimeout(() => setConverted(false), 2600);
@@ -116,84 +139,166 @@ export const SetupView: React.FC<SetupViewProps> = ({
     setBrokenPhotos((prev) => ({ ...prev, [itemId]: false }));
   };
 
+  const budgetUsedPct =
+    targetBudget > 0 ? Math.min(100, Math.round((calc.totalCapex / targetBudget) * 100)) : 0;
+
   return (
-    <div className="space-y-5 reveal-rise pb-44 lg:pb-28">
+    <div className="space-y-5 reveal-rise pb-48 lg:pb-32">
       {/* Compact Visual Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-2xl sm:text-3xl font-semibold text-ink">Setup Store</h1>
           <p className="text-xs sm:text-sm text-ink-muted">
-            Tap hardware to build your lounge cart and simulate payback live.
+            Slide your budget to auto-build a balanced kit, or add hardware manually from 0.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowBurnTuning((s) => !s)}
-          className="press-tactile self-start sm:self-auto inline-flex items-center gap-1.5 h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink hover:border-hairline-strong cursor-pointer whitespace-nowrap"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.7} />
-          Burn &amp; Costs
-          {showBurnTuning ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {totalItemsInCart > 0 && (
+            <button
+              type="button"
+              onClick={handleClearCart}
+              className="press-tactile inline-flex items-center gap-1.5 h-10 px-3.5 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink-muted hover:text-ink cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.7} />
+              Clear (0)
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowBurnTuning((s) => !s)}
+            className="press-tactile inline-flex items-center gap-1.5 h-10 px-4 rounded-full border border-hairline bg-surface-subtle text-xs font-medium text-ink hover:border-hairline-strong cursor-pointer whitespace-nowrap"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.7} />
+            Burn &amp; Costs
+            {showBurnTuning ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
       </div>
 
-      {/* Budget Tier Presets (Starter / Pro Lounge / Flagship) */}
-      <section className="grid grid-cols-3 gap-2.5 sm:gap-3.5">
-        {(['low', 'medium', 'high'] as SetupTier[]).map((tier) => {
-          const active = planner.selectedTier === tier;
-          const preview = calculateSetupPlan({
-            ...planner,
-            selectedTier: tier,
-            customQtyOverrides: {},
-            includeSuggested: tier !== 'low',
-            includeIgnorable: false,
-          });
-          return (
-            <button
-              key={tier}
-              type="button"
-              onClick={() => applyPreset(tier)}
-              className={`press-tactile text-left rounded-[20px] p-3.5 sm:p-4 flex flex-col justify-between gap-2.5 cursor-pointer ${
-                active ? 'matte-black-card' : 'glass-card glass-card-hover'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-1">
-                <div className="min-w-0">
-                  <div className={`text-xs sm:text-base font-semibold truncate ${active ? 'text-white' : 'text-ink'}`}>
-                    {PRESET_LABEL[tier].short}
-                  </div>
-                  <div className={`text-[10px] sm:text-xs mt-0.5 whitespace-nowrap ${active ? 'text-white/65' : 'text-ink-subtle'}`}>
-                    {preview.stationCount} seats
-                  </div>
-                </div>
-                <span
-                  className={`hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono tabular-nums shrink-0 ${
-                    active ? 'bg-white/14 text-white/90' : 'badge-available'
+      {/* Prominent Frosted-Glass Budget Slider Auto-Builder */}
+      <section className="glass-card rounded-[24px] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-ink-muted uppercase tracking-wider">
+              <Sparkles className="w-3.5 h-3.5" strokeWidth={1.8} />
+              Budget Auto-Builder
+            </div>
+            <div className="font-mono tabular-nums text-2xl sm:text-3xl font-semibold text-ink mt-0.5 leading-tight">
+              {formatMoney(targetBudget, currency)}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {BUDGET_PRESETS.map((preset) => {
+              const active = targetBudget === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    onChangePlanner({
+                      ...planner,
+                      targetBudget: preset,
+                    })
+                  }
+                  className={`press-tactile h-8 px-3 rounded-full text-xs font-mono tabular-nums font-medium cursor-pointer border whitespace-nowrap ${
+                    active
+                      ? 'bg-[#141518] dark:bg-white text-white dark:text-[#141518] border-transparent shadow-xs'
+                      : 'border-hairline bg-surface-subtle text-ink-muted hover:text-ink'
                   }`}
                 >
-                  {SETUP_TIER_META[tier].label}
-                </span>
-              </div>
-              <div
-                className={`rounded-[10px] px-2 py-1.5 sm:px-3 sm:py-2 flex items-baseline justify-between gap-1 ${
-                  active ? 'bg-white/[0.08] border border-white/10' : 'glass-well'
-                }`}
+                  {formatBudgetShort(preset, currency)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Range Slider */}
+        <div className="space-y-1.5">
+          <input
+            type="range"
+            min={100000}
+            max={1000000}
+            step={25000}
+            aria-label="Target lounge setup budget"
+            value={Math.min(1000000, Math.max(100000, targetBudget))}
+            onChange={(e) =>
+              onChangePlanner({
+                ...planner,
+                targetBudget: Number(e.target.value),
+              })
+            }
+            className="w-full h-2 rounded-full accent-[#141518] dark:accent-white cursor-pointer"
+          />
+          <div className="flex justify-between text-[10px] font-mono tabular-nums text-ink-subtle">
+            <span>{formatBudgetShort(100000, currency)}</span>
+            <span>{formatBudgetShort(500000, currency)}</span>
+            <span>{formatBudgetShort(1000000, currency)}+</span>
+          </div>
+        </div>
+
+        {/* Live Recommended Kit Breakdown inside Concentric Well */}
+        <div className="glass-well rounded-[16px] p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+          <div className="space-y-1 min-w-0">
+            <div className="text-[11px] font-semibold text-ink-muted">
+              Suggested balanced kit
+            </div>
+            <div className="text-xs sm:text-sm font-medium text-ink leading-snug">
+              {recommendation.summaryLabel}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums text-ink-subtle pt-0.5">
+              <span>
+                Bundle{' '}
+                <strong className="text-ink font-semibold">
+                  {formatMoney(recommendation.totalCost, currency)}
+                </strong>
+              </span>
+              <span>
+                Remaining{' '}
+                <strong className="text-ok font-semibold">
+                  {formatMoney(recommendation.remainingBudget, currency)}
+                </strong>
+              </span>
+              <span>
+                {recommendation.stationsCount} TVs · {recommendation.controllersCount} controllers
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleApplyRecommendation}
+            className="press-tactile inline-flex items-center justify-center gap-1.5 h-11 sm:h-10 px-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-xs font-semibold cursor-pointer whitespace-nowrap shadow-xs shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5" strokeWidth={2} />
+            Apply Suggested Bundle
+          </button>
+        </div>
+
+        {totalItemsInCart > 0 && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+              <span className="text-ink-muted">
+                Cart {formatMoney(calc.totalCapex, currency)} of {formatMoney(targetBudget, currency)}
+              </span>
+              <span
+                className={
+                  calc.totalCapex > targetBudget ? 'text-danger font-semibold' : 'text-ok font-semibold'
+                }
               >
-                <span className={`hidden sm:inline text-[10px] ${active ? 'text-white/55' : 'text-ink-subtle'}`}>
-                  Est. CapEx
-                </span>
-                <span
-                  className={`font-mono tabular-nums text-[11px] sm:text-base font-semibold whitespace-nowrap ${
-                    active ? 'text-white' : 'text-ink'
-                  }`}
-                >
-                  {formatMoney(preview.totalCapex, currency)}
-                </span>
-              </div>
-            </button>
-          );
-        })}
+                {calc.totalCapex > targetBudget
+                  ? `${formatMoney(calc.totalCapex - targetBudget, currency)} over`
+                  : `${formatMoney(targetBudget - calc.totalCapex, currency)} remaining`}
+              </span>
+            </div>
+            <PastelProgressBar
+              percent={budgetUsedPct}
+              tone={calc.totalCapex > targetBudget ? 'peach' : 'mint'}
+            />
+          </div>
+        )}
       </section>
 
       {/* Collapsible Monthly Burn & Cash Buffer Panel */}
@@ -201,7 +306,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
         <section className="glass-card rounded-[20px] p-4 sm:p-5 space-y-3 reveal-rise">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold text-ink-muted">
-              Monthly Burn · <span className="font-mono tabular-nums text-ink">{formatMoney(calc.monthlyBurn, currency)}/mo</span>
+              Monthly Burn ·{' '}
+              <span className="font-mono tabular-nums text-ink">
+                {formatMoney(calc.monthlyBurn, currency)}/mo
+              </span>
             </h2>
             <span className="text-[11px] text-ink-subtle font-mono tabular-nums">
               Cash Buffer {formatMoney(calc.recommendedCashBuffer, currency)}
@@ -307,13 +415,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
         <div className="flex items-center gap-2 text-xs text-ink-muted">
           <span className="glass-well px-3 py-1.5 rounded-full font-mono tabular-nums">
-            <span className="font-semibold text-ink">{calc.stationCount}</span> seats ·{' '}
-            <span className="font-semibold text-ink">{totalItemsInCart}</span> items
+            <span className="font-semibold text-ink">{calc.stationCount}</span> TVs ·{' '}
+            <span className="font-semibold text-ink">{calc.controllerCount}</span> pads ·{' '}
+            <span className="font-semibold text-ink">{totalItemsInCart}</span> in cart
           </span>
         </div>
       </div>
 
-      {/* Visual E-Commerce Hardware Store Grid (2-col mobile, 3-col desktop) */}
+      {/* Visual E-Commerce Hardware Store Grid with Real Studio Photos */}
       <section className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
         {visibleLines.map((line) => {
           const isInCart = line.included && line.qty > 0;
@@ -326,6 +435,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
           const badgeLabel =
             line.item.bucket === 'Ignorable' ? 'Skip Now' : line.item.bucket;
 
+          const activePhotoUrl =
+            planner.customPhotoOverrides?.[line.item.id] ?? line.item.imageUrl ?? null;
+
           return (
             <article
               key={line.item.id}
@@ -333,36 +445,37 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 isInCart ? 'ring-1 ring-[#141518]/18 dark:ring-white/25' : ''
               }`}
             >
-              {/* Top-left colored pill badge + optional station tag */}
+              {/* Top-left colored pill badge + optional per-controller note */}
               <div className="flex items-center justify-between gap-1.5">
                 <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap ${badgeClass}`}>
                   {badgeLabel}
                 </span>
-                {line.item.stationKind && (
-                  <span className="text-[10px] font-mono tabular-nums text-ink-subtle truncate">
-                    ~{formatMoney(line.item.defaultHourlyRate ?? planner.avgHourlyRate, currency)}/h
+                {line.item.id === 'itm-ctrl' ? (
+                  <span className="text-[10px] font-mono tabular-nums text-ok font-semibold truncate">
+                    {formatMoney(controllerRate, currency)}/h each
                   </span>
-                )}
+                ) : line.item.stationKind ? (
+                  <span className="text-[10px] font-mono tabular-nums text-ink-subtle truncate">
+                    {line.item.stationKind}
+                  </span>
+                ) : null}
               </div>
 
-              {/* Clean minimalist SVG or custom photo showcase well */}
-              <div className="glass-well rounded-[12px] h-24 sm:h-28 flex items-center justify-center relative overflow-hidden group">
-                {(() => {
-                  const customUrl = planner.customPhotoOverrides?.[line.item.id];
-                  if (customUrl && isSafeImageUrl(customUrl) && !brokenPhotos[line.item.id]) {
-                    return (
-                      <img
-                        src={customUrl}
-                        alt={line.item.name}
-                        className="w-full h-full object-cover"
-                        onError={() =>
-                          setBrokenPhotos((prev) => ({ ...prev, [line.item.id]: true }))
-                        }
-                      />
-                    );
-                  }
-                  return <HardwareGlyph itemId={line.item.id} className="w-14 h-14 sm:w-16 sm:h-16" />;
-                })()}
+              {/* Clean Studio Product Photo with Graceful SVG Fallback */}
+              <div className="rounded-[14px] h-28 sm:h-36 bg-[#F4F6FA] border border-black/[0.04] flex items-center justify-center relative overflow-hidden group">
+                {activePhotoUrl && isSafeImageUrl(activePhotoUrl) && !brokenPhotos[line.item.id] ? (
+                  <img
+                    src={activePhotoUrl}
+                    alt={line.item.name}
+                    loading="lazy"
+                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    onError={() =>
+                      setBrokenPhotos((prev) => ({ ...prev, [line.item.id]: true }))
+                    }
+                  />
+                ) : (
+                  <HardwareGlyph itemId={line.item.id} className="w-16 h-16 sm:w-20 sm:h-20" />
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -371,13 +484,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     setPhotoError('');
                   }}
                   aria-label={`Set photo for ${line.item.name}`}
-                  title="Upload custom photo"
-                  className="absolute bottom-1.5 left-1.5 w-6 h-6 rounded-full bg-white/85 dark:bg-black/60 border border-hairline flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer opacity-75 group-hover:opacity-100"
+                  title="Upload custom photo or paste URL"
+                  className="absolute bottom-1.5 left-1.5 w-6 h-6 rounded-full bg-white/88 border border-black/10 flex items-center justify-center text-slate-700 hover:text-black cursor-pointer opacity-75 group-hover:opacity-100 shadow-xs"
                 >
                   <ImagePlus className="w-3 h-3" strokeWidth={1.8} />
                 </button>
                 {isInCart && (
-                  <span className="absolute top-2 right-2 w-5 h-5 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] text-[10px] font-mono font-semibold flex items-center justify-center shadow-xs">
+                  <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-[#141518] text-white text-[11px] font-mono font-semibold flex items-center justify-center shadow-sm">
                     {line.qty}
                   </span>
                 )}
@@ -412,7 +525,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                       type="button"
                       onClick={() => handleQty(line.item.id, line.item.bucket, line.qty - 1)}
                       aria-label={`Remove one ${line.item.name}`}
-                      className="w-7 h-7 sm:w-7 sm:h-7 rounded-full flex items-center justify-center text-ink hover:bg-ink/[0.06] cursor-pointer"
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-ink hover:bg-ink/[0.06] cursor-pointer"
                     >
                       <Minus className="w-3 h-3" />
                     </button>
@@ -423,7 +536,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                       type="button"
                       onClick={() => handleQty(line.item.id, line.item.bucket, line.qty + 1)}
                       aria-label={`Add one more ${line.item.name}`}
-                      className="w-7 h-7 sm:w-7 sm:h-7 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] flex items-center justify-center cursor-pointer"
+                      className="w-7 h-7 rounded-full bg-[#141518] dark:bg-white text-white dark:text-[#141518] flex items-center justify-center cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
                     </button>
@@ -445,7 +558,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
         })}
       </section>
 
-      {/* Pinned Bottom Live Income & ROI Simulator Bar (portaled so backdrop-filter/transform never traps position:fixed) */}
+      {/* Pinned Bottom Live Income & ROI Simulator Bar */}
       {totalItemsInCart > 0 && typeof document !== 'undefined' && createPortal(
         <div
           className="fixed left-3 right-3 lg:left-1/2 lg:-translate-x-1/2 lg:w-[calc(min(100vw-40px,1440px)-32px)] bottom-[calc(76px+env(safe-area-inset-bottom,0px))] lg:bottom-5 z-20 glass-sheet rounded-[22px] p-3 sm:p-4 shadow-xl border border-hairline-strong"
@@ -461,7 +574,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </span>
                 <div className="min-w-0">
                   <div className="text-[10px] text-ink-subtle font-medium uppercase tracking-wider">
-                    {totalItemsInCart} items · {calc.stationCount} seats
+                    {calc.stationCount} TVs · {calc.controllerCount} pads
                   </div>
                   <div className="font-mono tabular-nums text-base sm:text-lg font-semibold text-ink leading-tight">
                     {formatMoney(calc.totalCapex, currency)}
@@ -481,21 +594,21 @@ export const SetupView: React.FC<SetupViewProps> = ({
               </div>
             </div>
 
-            {/* Interactive Daily Play Hours Slider + Hourly Rate Stepper */}
+            {/* Interactive Daily Play Hours Slider + Per-Controller Rate Stepper */}
             <div className="flex flex-wrap items-center gap-3 sm:gap-4 flex-1 lg:max-w-md">
               <div className="flex-1 min-w-[140px] space-y-1">
                 <div className="flex items-center justify-between text-[10px] text-ink-muted">
-                  <span>Daily Play Hours</span>
+                  <span>Daily Hrs / Controller</span>
                   <span className="font-mono tabular-nums font-semibold text-ink">
-                    {planner.avgDailyHoursPerStation}h/seat
+                    {planner.avgDailyHoursPerStation}h
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={3}
+                  min={2}
                   max={14}
                   step={0.5}
-                  aria-label="Expected daily play hours per station"
+                  aria-label="Expected daily play hours per controller"
                   value={planner.avgDailyHoursPerStation}
                   onChange={(e) =>
                     onChangePlanner({
@@ -513,26 +626,26 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   onClick={() =>
                     onChangePlanner({
                       ...planner,
-                      avgHourlyRate: Math.max(30, planner.avgHourlyRate - 10),
+                      controllerHourlyRate: Math.max(20, controllerRate - 5),
                     })
                   }
-                  aria-label="Decrease hourly rate"
+                  aria-label="Decrease per-controller hourly rate"
                   className="w-7 h-7 rounded-full flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <Minus className="w-3 h-3" />
                 </button>
                 <span className="px-1.5 text-[11px] font-mono tabular-nums font-semibold text-ink whitespace-nowrap">
-                  {formatMoney(planner.avgHourlyRate, currency)}/h
+                  {formatMoney(controllerRate, currency)}/pad·h
                 </span>
                 <button
                   type="button"
                   onClick={() =>
                     onChangePlanner({
                       ...planner,
-                      avgHourlyRate: Math.min(300, planner.avgHourlyRate + 10),
+                      controllerHourlyRate: Math.min(250, controllerRate + 5),
                     })
                   }
-                  aria-label="Increase hourly rate"
+                  aria-label="Increase per-controller hourly rate"
                   className="w-7 h-7 rounded-full flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
@@ -547,10 +660,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   <span className="text-ink-subtle">Payback</span>
                   <span
                     className={`font-mono tabular-nums font-semibold ${
-                      calc.paybackMonths !== null ? 'text-ok' : 'text-danger'
+                      calc.paybackMonths !== null ? 'text-ok' : 'text-ink-subtle'
                     }`}
                   >
-                    {calc.paybackMonths !== null ? `~${calc.paybackMonths}m` : 'Adjust'}
+                    {calc.controllerCount === 0
+                      ? 'Add pads'
+                      : calc.paybackMonths !== null
+                        ? `~${calc.paybackMonths}m`
+                        : 'Adjust'}
                   </span>
                 </div>
                 <PastelProgressBar
@@ -571,7 +688,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   </>
                 ) : (
                   <>
-                    Launch Floor
+                    Launch My Floor
                     <ArrowRight className="w-3.5 h-3.5" strokeWidth={2} />
                   </>
                 )}
@@ -615,7 +732,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="glass-well rounded-[14px] h-32 flex items-center justify-center overflow-hidden">
+            <div className="rounded-[14px] bg-[#F4F6FA] h-36 flex items-center justify-center overflow-hidden">
               {photoDraft && isSafeImageUrl(photoDraft) ? (
                 <img src={photoDraft} alt={photoItem.name} className="h-full w-full object-contain" />
               ) : (
@@ -659,7 +776,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   onClick={() => setPhotoDraft('')}
                   className="h-9 px-3 text-xs text-danger cursor-pointer"
                 >
-                  Reset Icon
+                  Restore Default
                 </button>
               )}
             </div>
